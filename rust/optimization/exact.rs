@@ -47,16 +47,21 @@ fn members(row: &[u64]) -> impl Iterator<Item = usize> + '_ {
 // Eliminate the vertex whose neighbors lack the fewest edges among themselves, join them all
 // and repeat. Returns each vertex with the neighbors it still has at its turn.
 fn plan(n: usize, edges: &[Exact]) -> Option<Vec<(usize, Vec<usize>)>> {
-    let mut near = vec![vec![0u64; n.div_ceil(64)]; n];
+    let words = n.div_ceil(64);
+    let mut near = vec![0u64; n * words];
     for &(u, v, _) in edges {
-        near[u][v / 64] |= 1 << (v % 64);
-        near[v][u / 64] |= 1 << (u % 64);
+        near[u * words + (v / 64)] |= 1 << (v % 64);
+        near[v * words + (u / 64)] |= 1 << (u % 64);
     }
     // Fewest missing edges first, then fewest neighbors. Recount only what has changed.
-    let count = |near: &[Vec<u64>], v: usize| {
-        let row = &near[v];
+    let count = |near: &[u64], v: usize| {
+        let row = &near[v * words..(v + 1) * words];
         let missing: u32 = members(row)
-            .flat_map(|a| row.iter().zip(&near[a]).map(|(x, y)| (x & !y).count_ones()))
+            .flat_map(|a| {
+                row.iter()
+                    .zip(&near[a * words..(a + 1) * words])
+                    .map(|(x, y)| (x & !y).count_ones())
+            })
             .sum();
         let degree: u32 = row.iter().map(|w| w.count_ones()).sum();
         // Each neighbor also lacks an edge to itself.
@@ -65,6 +70,7 @@ fn plan(n: usize, edges: &[Exact]) -> Option<Vec<(usize, Vec<usize>)>> {
     let mut cost = vec![None; n];
     let mut left: Vec<_> = (0..n).collect();
     let mut steps = Vec::with_capacity(n);
+    let mut row = vec![0u64; words];
     let mut entries = 0;
     while !left.is_empty() {
         for &v in &left {
@@ -72,7 +78,9 @@ fn plan(n: usize, edges: &[Exact]) -> Option<Vec<(usize, Vec<usize>)>> {
         }
         let i = (0..left.len()).min_by_key(|&i| cost[left[i]])?;
         let v = left.swap_remove(i);
-        let row = std::mem::take(&mut near[v]);
+        let v_off = v * words;
+        row.copy_from_slice(&near[v_off..v_off + words]);
+        near[v_off..v_off + words].fill(0);
         let stay: Vec<_> = members(&row).collect();
         if stay.len() > NEAR {
             return None;
@@ -82,15 +90,16 @@ fn plan(n: usize, edges: &[Exact]) -> Option<Vec<(usize, Vec<usize>)>> {
             return None;
         }
         for &a in &stay {
-            for (x, y) in near[a].iter_mut().zip(&row) {
+            let a_off = a * words;
+            for (x, y) in near[a_off..a_off + words].iter_mut().zip(&row) {
                 *x |= y;
             }
-            near[a][a / 64] &= !(1 << (a % 64));
-            near[a][v / 64] &= !(1 << (v % 64));
+            near[a_off + (a / 64)] &= !(1 << (a % 64));
+            near[a_off + (v / 64)] &= !(1 << (v % 64));
         }
         for &a in &stay {
             cost[a] = None;
-            members(&near[a]).for_each(|b| cost[b] = None);
+            members(&near[a * words..(a + 1) * words]).for_each(|b| cost[b] = None);
         }
         steps.push((v, stay));
     }

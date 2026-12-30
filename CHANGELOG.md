@@ -4,6 +4,16 @@ What changed, newest first. Dates are those of the merge.
 
 [README](README.md) · [Documentation](docs/README.md) · [Contributing](CONTRIBUTING.md)
 
+## 0.4.0
+
+### 2026-12-30
+
+- Added six universal classical engines extending FAQE to arbitrary inputs alongside the eleven archived hardware benchmarks ([#30](https://github.com/Porismo/Faqe/pull/30)): `qubo` (QUBO/Ising/higher-order PUBO with certified dual bounds), `ilp` (signed 0-1 integer linear programming with Bounded-Variable Revised Simplex and Farkas certificates), `sat` (CDCL SAT and core-guided weighted MaxSAT with RUP and cascade-core proofs), `chemistry` (64-orbital FCIDUMP exact FCI and Heat-Bath Selected CI + PT2), `circuit` (4-tier OpenQASM 2.0 simulator: Clifford stabilizer, statevector, Sparse Pauli Propagation, and 1D MPS), and `hamiltonian` (exact Lanczos/Chebyshev and 1D MPS DMRG/TEBD).
+- Added `faqe import` and direct file-path solving for ten standard formats (`.gph`, `.col`, `.mtx`, `.qubo`, `.lp`, `.opb`, `.cnf`, `.wcnf`, `.fcidump`, `.qasm`), and expanded `faqe judge` and [`verification/proof.py`](verification/proof.py) with certified dual-bound refutation across twelve of seventeen tasks ([#30](https://github.com/Porismo/Faqe/pull/30)).
+- Formalized the ten-law [Performance Doctrine](docs/performance-doctrine.md) (grounded in 1960s–1980s classical algorithms) and enforced it via [AGENTS.md](AGENTS.md), automated CI checks (`verification/doctrine.py`), and a 21-workload randomized paired benchmark and proof harness (`verification/universal_bench.py`), delivering 1.1×–47.6× wall speedups (up to 61.8× CPU, up to 34% lower RSS, and 2.00× tighter QUBO roof-dual bounds) with 36/36 Kani `0.68.0` formal proof harnesses passing ([#30](https://github.com/Porismo/Faqe/pull/30)).
+- Back-ported the Performance Doctrine to `nitrogen` (shared lazy-growth Olsen thick-restart Davidson and stack FCIDUMP parsing) and `maxcut` (flat bitset elimination and 2-pass CSR annealing), and modularized the six universal engines into clean submodules.
+- Hardened MaxCut annealing for subnormal weights and fetched discovery archives on demand ([#30](https://github.com/Porismo/Faqe/pull/30)).
+
 ## 0.3.8
 
 ### 2026-12-24

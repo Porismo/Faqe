@@ -650,9 +650,10 @@ def make_workloads(workdir: Path) -> list[dict]:
 
 def run_once(binary: Path, cmd: list[str], payload: bytes | None) -> tuple[dict, dict]:
     env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+    use_gnu_time = sys.platform == "linux" and os.access("/usr/bin/time", os.X_OK)
     with tempfile.TemporaryFile() as out_f, tempfile.NamedTemporaryFile() as rss_f:
         full_cmd = [str(binary), *cmd]
-        if sys.platform == "linux":
+        if use_gnu_time:
             full_cmd = ["/usr/bin/time", "-o", rss_f.name, "-f", "%M", "--", *full_cmd]
         in_f = None
         actions = [(os.POSIX_SPAWN_DUP2, out_f.fileno(), 1)]
@@ -672,9 +673,12 @@ def run_once(binary: Path, cmd: list[str], payload: bytes | None) -> tuple[dict,
                 raise RuntimeError(
                     f"command failed (status={status}): {full_cmd}\n{err}"
                 )
-            peak = (
-                int(rss_f.read()) * 1024 if sys.platform == "linux" else usage.ru_maxrss
-            )
+            if use_gnu_time:
+                peak = int(rss_f.read()) * 1024
+            elif sys.platform == "linux":
+                peak = usage.ru_maxrss * 1024
+            else:
+                peak = usage.ru_maxrss
             out_f.seek(0)
             parsed = json.load(out_f)
         finally:

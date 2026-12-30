@@ -30,7 +30,7 @@ Forty-two edges cross. The seven dotted ones do not. The `proof` shows that no o
 
 ## Status
 
-- **Version.** 0.3.8, pre-1.0.
+- **Version.** 0.4.0, pre-1.0.
 - **Maturity.** Actively maintained. Requests and results can still change between minor versions.
 - **Platforms.** macOS 15 on Apple silicon and Linux on x86-64, both tested by [CI](https://github.com/Porismo/Faqe/actions/workflows/test.yml).
 - **Maintainer.** [Mikko Kotila](https://github.com/mikkokotila), as part of [Porismo](https://github.com/Porismo).
@@ -96,7 +96,7 @@ The [benchmark data](src/faqe/data/NOTICE.md) keeps the terms of its sources. Io
 
 If you use FAQE in your research, please cite it. Both forms mirror [CITATION.cff](CITATION.cff), which also feeds **Cite this repository** on GitHub. There is no DOI yet.
 
-Kotila, M. (2026). FAQE (Version 0.3.8) [Computer software]. https://github.com/Porismo/Faqe
+Kotila, M. (2026). FAQE (Version 0.4.0) [Computer software]. https://github.com/Porismo/Faqe
 
 ```bibtex
 @software{Kotila_FAQE_2026,
@@ -105,7 +105,7 @@ Kotila, M. (2026). FAQE (Version 0.3.8) [Computer software]. https://github.com/
   month = dec,
   title = {{FAQE}},
   url = {https://github.com/Porismo/Faqe},
-  version = {0.3.8},
+  version = {0.4.0},
   year = {2026}
 }
 ```

@@ -2,10 +2,13 @@
 //! chemist's ordering (pq|rs). Work in the spin-exchange symmetric sector.
 use crate::kernels::nitrogen;
 use anyhow::{bail, ensure, Result};
-use nalgebra::{DMatrix, DVector};
 use std::f64::consts::SQRT_2;
+mod davidson;
+mod fci;
 pub(crate) mod general;
+mod hci;
 mod rhf;
+use davidson::{davidson_solve, DavidsonOpts};
 const N: usize = 16;
 pub const FRESH: usize = 208;
 
@@ -64,12 +67,19 @@ pub(crate) fn archive(text: &str, work: &mut Workspace) -> Result<f64> {
     ensure!(meta.contains("NORB=  16,NELEC=10"), "invalid N2 header");
     for line in data.lines().filter(|l| !l.trim().is_empty()) {
         let mut fields = line.split_whitespace();
-        let x = fields.next().unwrap().parse::<f64>()?;
-        let ids = fields
-            .map(str::parse::<usize>)
-            .collect::<Result<Vec<_>, _>>()?;
+        let x = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("invalid FCIDUMP row"))?
+            .parse::<f64>()?;
+        let mut ids = [0usize; 4];
+        for slot in &mut ids {
+            *slot = fields
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("invalid FCIDUMP row"))?
+                .parse::<usize>()?;
+        }
         ensure!(
-            x.is_finite() && ids.len() == 4 && ids.iter().all(|&i| i <= N),
+            x.is_finite() && fields.next().is_none() && ids.iter().all(|&i| i <= N),
             "invalid FCIDUMP row"
         );
         if ids == [0, 0, 0, 0] {
@@ -229,70 +239,33 @@ fn energy<const K: usize>(ints: &Integrals, work: &mut Workspace) -> Result<f64>
         index += 1;
         ends.push(values.len());
     }
-    let apply = |x: &DVector<f64>| {
-        DVector::from_iterator(
-            index,
-            ends.windows(2).map(|span| {
-                columns[span[0]..span[1]]
+    let (e, _, converged) = davidson_solve(
+        index,
+        &diag,
+        None,
+        DavidsonOpts {
+            max_sub: 22,
+            max_iter: 180,
+            tol: 2e-8,
+            shift_floor: 0.01,
+            init_zero: true,
+        },
+        |x, out| {
+            for (dst, span) in out.iter_mut().zip(ends.windows(2)) {
+                let mut sum = 0.0;
+                for (&col, &h) in columns[span[0]..span[1]]
                     .iter()
                     .zip(&values[span[0]..span[1]])
-                    .map(|(&i, &h)| h * x[i as usize])
-                    .sum::<f64>()
-            }),
-        )
-    };
-    davidson(&diag, apply)
-}
-
-// Restart at 22 search vectors. A result requires a small residual in the
-// original space, independently of convergence in the projected subspace.
-fn davidson(diag: &[f64], apply: impl Fn(&DVector<f64>) -> DVector<f64>) -> Result<f64> {
-    let n = diag.len();
-    let mut basis: Vec<DVector<f64>> = vec![];
-    let mut images = vec![];
-    let mut trial = DVector::zeros(n);
-    trial[0] = 1.;
-    let mut h = DMatrix::zeros(22, 22);
-    for _ in 0..180 {
-        for _ in 0..2 {
-            for v in &basis {
-                trial.axpy(-trial.dot(v), v, 1.);
+                {
+                    sum += h * x[col as usize];
+                }
+                *dst = sum;
             }
-        }
-        ensure!(trial.normalize_mut() > 1e-15, "dependent CI correction");
-        let image = apply(&trial);
-        let m = basis.len();
-        basis.push(trial);
-        for r in 0..=m {
-            h[(m, r)] = basis[r].dot(&image);
-            h[(r, m)] = h[(m, r)];
-        }
-        images.push(image);
-        let eig = h
-            .view((0, 0), (m + 1, m + 1))
-            .into_owned()
-            .symmetric_eigen();
-        let (k, e) = eig.eigenvalues.argmin();
-        let mut x = DVector::zeros(n);
-        let mut residual = DVector::zeros(n);
-        for i in 0..=m {
-            x.axpy(eig.eigenvectors[(i, k)], &basis[i], 1.);
-            residual.axpy(eig.eigenvectors[(i, k)], &images[i], 1.);
-        }
-        residual.axpy(-e, &x, 1.);
-        if residual.norm() < 2e-8 {
-            return Ok(e);
-        }
-        if basis.len() == 22 {
-            basis.clear();
-            images.clear();
-            trial = x
-        } else {
-            for i in 0..n {
-                residual[i] /= (diag[i] - e).max(0.01);
-            }
-            trial = residual;
-        }
+        },
+    );
+    if converged {
+        Ok(e)
+    } else {
+        bail!("selected CI did not converge")
     }
-    bail!("selected CI did not converge")
 }
