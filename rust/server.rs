@@ -13,14 +13,34 @@ fn tools() -> Value {
             tasks.push("discovery");
             let mut request = catalog()["schema"].take();
             let defs = request.as_object_mut().unwrap().remove("$defs").unwrap();
-            let judged = ["Cut", "Independent", "Pack"]
-                .map(|name| json!({"$ref":format!("#/$defs/{name}")}));
-            let rules = json!({"Cut":defs["Cut"],"Independent":defs["Independent"],"Pack":defs["Pack"]});
+            let judged = [
+                "Cut",
+                "Independent",
+                "Pack",
+                "Qubo",
+                "Ilp",
+                "Sat",
+                "Chemistry",
+                "Hamiltonian",
+            ]
+            .map(|name| json!({"$ref":format!("#/$defs/{name}")}));
+            let rules = json!({
+                "Cut": defs["Cut"],
+                "Independent": defs["Independent"],
+                "Pack": defs["Pack"],
+                "Qubo": defs["Qubo"],
+                "Ilp": defs["Ilp"],
+                "IlpConstraint": defs["IlpConstraint"],
+                "Sat": defs["Sat"],
+                "Chemistry": defs["Chemistry"],
+                "Hamiltonian": defs["Hamiltonian"],
+                "PauliTerm": defs["PauliTerm"],
+            });
             json!({"tools":[
-                {"name":"catalog","description":"Request schema and eleven runnable examples","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+                {"name":"catalog","description":"Request schema and seventeen runnable examples","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
                 {"name":"example","description":"Run an offline example","inputSchema":{"type":"object","properties":{"task":{"enum":TASKS,"type":"string"}},"required":["task"],"additionalProperties":false}},
                 {"name":"solve","description":"Run a supplied FAQE instance","inputSchema":{"type":"object","$defs":defs,"properties":{"request":request},"required":["request"],"additionalProperties":false}},
-                {"name":"judge","description":"Rule on a claimed answer to a maxcut, independent_set or knapsack request: best_possible, beaten, impossible, invalid or open","inputSchema":{"type":"object","$defs":rules,"properties":{"request":{"oneOf":judged},"claim":{"type":"object","description":"An answer in the form that solve returns, its value or both","properties":{"answer":{"type":"array","items":{"type":"integer"}},"value":{"type":"number"}},"minProperties":1,"additionalProperties":false}},"required":["request","claim"],"additionalProperties":false}},
+                {"name":"judge","description":"Rule on a claimed answer or value to a maxcut, independent_set, knapsack, qubo, ilp, sat (MaxSAT), chemistry or hamiltonian request: best_possible, beaten, impossible, invalid or open","inputSchema":{"type":"object","$defs":rules,"properties":{"request":{"oneOf":judged},"claim":{"type":"object","description":"An answer in the form that solve returns, its value or both","properties":{"answer":{"type":"array","items":{"type":"integer"}},"value":{"type":"number"}},"minProperties":1,"additionalProperties":false}},"required":["request","claim"],"additionalProperties":false}},
                 {"name":"benchmark","description":"Compare against pinned benchmarks. Some datasets download on first use.","inputSchema":{"type":"object","properties":{"task":{"type":"string","enum":tasks},"width":{"type":["integer","null"]},"backend":{"enum":["auto","fresh"]}},"required":["task"],"additionalProperties":false}}
             ]})
         })

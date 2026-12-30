@@ -1,0 +1,121 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[path = "../../src/faqe/native/kernels/chemistry.rs"]
+mod kernel;
+use kernel::{double_phase, excitation_degree, single_phase};
+
+#[cfg(kani)]
+#[kani::proof]
+fn single_phase_symmetric_and_unit() {
+    let det: u64 = kani::any();
+    let from: u32 = kani::any();
+    let to: u32 = kani::any();
+    kani::assume(from < 64 && to < 64 && from != to);
+    kani::assume((det >> from) & 1 == 1);
+    kani::assume((det >> to) & 1 == 0);
+    let ket = (det ^ (1u64 << from)) | (1u64 << to);
+    assert!(excitation_degree(det, ket) == 1);
+    let p = single_phase(det, from, to);
+    assert!(p == 1 || p == -1);
+    assert!(p == single_phase(ket, to, from));
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn double_phase_symmetric_and_antisymmetric() {
+    let det: u64 = kani::any();
+    let from1: u32 = kani::any();
+    let from2: u32 = kani::any();
+    let to1: u32 = kani::any();
+    let to2: u32 = kani::any();
+    kani::assume(from1 < from2 && from2 < 64);
+    kani::assume(to1 < to2 && to2 < 64);
+    kani::assume((det >> from1) & 1 == 1 && (det >> from2) & 1 == 1);
+    kani::assume((det >> to1) & 1 == 0 && (det >> to2) & 1 == 0);
+    let ket = (det ^ (1u64 << from1) ^ (1u64 << from2)) | (1u64 << to1) | (1u64 << to2);
+    assert!(excitation_degree(det, ket) == 2);
+    let p = double_phase(det, from1, from2, to1, to2);
+    assert!(p == 1 || p == -1);
+    assert!(p == double_phase(ket, to1, to2, from1, from2));
+    assert!(double_phase(det, from1, from2, to2, to1) == -p);
+    assert!(double_phase(det, from2, from1, to1, to2) == -p);
+}
+
+#[cfg(test)]
+fn jw_annihilate(det: u64, orb: u32) -> (u64, i8) {
+    assert!((det >> orb) & 1 == 1);
+    let below = if orb == 0 {
+        0
+    } else {
+        (det & ((1u64 << orb) - 1)).count_ones()
+    };
+    let sign = if below & 1 == 0 { 1 } else { -1 };
+    (det ^ (1u64 << orb), sign)
+}
+
+#[cfg(test)]
+fn jw_create(det: u64, orb: u32) -> (u64, i8) {
+    assert!((det >> orb) & 1 == 0);
+    let below = if orb == 0 {
+        0
+    } else {
+        (det & ((1u64 << orb) - 1)).count_ones()
+    };
+    let sign = if below & 1 == 0 { 1 } else { -1 };
+    (det | (1u64 << orb), sign)
+}
+
+#[test]
+fn oracle() {
+    assert_eq!(excitation_degree(0b11, 0b111), u32::MAX);
+    assert_eq!(excitation_degree(0b1101, 0b1101), 0);
+    assert_eq!(single_phase(0b101, 2, 2), 1);
+
+    let mut state = 1337u64;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state
+    };
+    for _ in 0..5000 {
+        let det = next_u64();
+        let occ = det.count_ones();
+        if occ < 2 || occ > 62 {
+            continue;
+        }
+        let mut from1 = (next_u64() % 64) as u32;
+        while (det >> from1) & 1 == 0 {
+            from1 = (from1 + 1) % 64;
+        }
+        let mut from2 = (next_u64() % 64) as u32;
+        while from2 == from1 || (det >> from2) & 1 == 0 {
+            from2 = (from2 + 1) % 64;
+        }
+        let mut to1 = (next_u64() % 64) as u32;
+        while (det >> to1) & 1 == 1 {
+            to1 = (to1 + 1) % 64;
+        }
+        let mut to2 = (next_u64() % 64) as u32;
+        while to2 == to1 || (det >> to2) & 1 == 1 {
+            to2 = (to2 + 1) % 64;
+        }
+        // Check single excitation against explicit Jordan-Wigner a^dagger_{to1} a_{from1}
+        let (d1, s1) = jw_annihilate(det, from1);
+        let (d2, s2) = jw_create(d1, to1);
+        assert_eq!(single_phase(det, from1, to1), s1 * s2);
+        assert_eq!(single_phase(d2, to1, from1), s1 * s2);
+        assert_eq!(excitation_degree(det, d2), 1);
+
+        // Check double excitation against explicit Jordan-Wigner a^dagger_{to1} a^dagger_{to2} a_{from2} a_{from1}
+        let (e1, p1) = jw_annihilate(det, from1);
+        let (e2, p2) = jw_annihilate(e1, from2);
+        let (e3, p3) = jw_create(e2, to2);
+        let (e4, p4) = jw_create(e3, to1);
+        let jw = p1 * p2 * p3 * p4;
+        assert_eq!(double_phase(det, from1, from2, to1, to2), jw);
+        assert_eq!(double_phase(e4, to1, to2, from1, from2), jw);
+        assert_eq!(excitation_degree(det, e4), 2);
+    }
+}

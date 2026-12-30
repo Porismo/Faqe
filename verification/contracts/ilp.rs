@@ -1,0 +1,169 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+#[path = "../../src/faqe/native/kernels/ilp.rs"]
+mod kernel;
+use kernel::{branch_bound, dual_gain, row_limits};
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn row_limits_exact() {
+    let coeffs: [i64; 4] = core::array::from_fn(|_| kani::any::<i8>() as i64);
+    let fixed: [u8; 4] = core::array::from_fn(|_| {
+        let f: u8 = kani::any();
+        kani::assume(f <= 2);
+        f
+    });
+    let x: [u8; 4] = core::array::from_fn(|j| {
+        let bit: u8 = kani::any::<bool>() as u8;
+        if fixed[j] < 2 {
+            kani::assume(bit == fixed[j]);
+        }
+        bit
+    });
+    let (lo, hi) = row_limits(&coeffs, &fixed);
+    let mut lhs = 0i128;
+    let mut lo_attained = 0i128;
+    let mut hi_attained = 0i128;
+    for j in 0..4 {
+        let a = coeffs[j] as i128;
+        if x[j] == 1 {
+            lhs += a;
+        }
+        let lo_bit = if fixed[j] < 2 {
+            fixed[j]
+        } else {
+            (a < 0) as u8
+        };
+        let hi_bit = if fixed[j] < 2 {
+            fixed[j]
+        } else {
+            (a > 0) as u8
+        };
+        if lo_bit == 1 {
+            lo_attained += a;
+        }
+        if hi_bit == 1 {
+            hi_attained += a;
+        }
+    }
+    assert!(lo <= lhs && lhs <= hi);
+    assert!(lo == lo_attained && hi == hi_attained);
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn dual_bound_and_farkas_sound() {
+    let obj: [i128; 3] = core::array::from_fn(|_| kani::any::<i8>() as i128);
+    let a: [[i64; 3]; 2] =
+        core::array::from_fn(|_| core::array::from_fn(|_| kani::any::<i8>() as i64));
+    let rhs: [i128; 2] = core::array::from_fn(|_| kani::any::<i8>() as i128);
+    let prices: [i128; 2] = core::array::from_fn(|_| (kani::any::<u8>() & 63) as i128);
+    let fixed: [u8; 3] = core::array::from_fn(|_| {
+        let f: u8 = kani::any();
+        kani::assume(f <= 2);
+        f
+    });
+    let x: [u8; 3] = core::array::from_fn(|j| {
+        let bit: u8 = kani::any::<bool>() as u8;
+        if fixed[j] < 2 {
+            kani::assume(bit == fixed[j]);
+        }
+        bit
+    });
+
+    // Assume x is feasible: A x <= b.
+    for i in 0..2 {
+        let mut lhs = 0i128;
+        for j in 0..3 {
+            if x[j] == 1 {
+                lhs += a[i][j] as i128;
+            }
+        }
+        kani::assume(lhs <= rhs[i]);
+    }
+
+    let rows = [0u32, 1u32];
+    let gains: [i128; 3] =
+        core::array::from_fn(|j| dual_gain(obj[j], &prices, &rows, &[a[0][j], a[1][j]]));
+    let zero_gains: [i128; 3] =
+        core::array::from_fn(|j| dual_gain(0, &prices, &rows, &[a[0][j], a[1][j]]));
+    let p_dot_b = prices[0] * rhs[0] + prices[1] * rhs[1];
+    let val = obj[0] * x[0] as i128 + obj[1] * x[1] as i128 + obj[2] * x[2] as i128;
+    assert!(val <= branch_bound(p_dot_b, &gains, &fixed));
+    // Farkas soundness: whenever a feasible completion exists, zero-objective bound >= 0.
+    assert!(0 <= branch_bound(p_dot_b, &zero_gains, &fixed));
+}
+
+#[test]
+fn oracle() {
+    let mut state = 314159u64;
+    let mut draw = |k: usize| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 33) as usize % k
+    };
+    for _ in 0..1000 {
+        let coeffs: [i64; 6] = core::array::from_fn(|_| draw(31) as i64 - 15);
+        let fixed: [u8; 6] = core::array::from_fn(|_| draw(3) as u8);
+        let (lo, hi) = row_limits(&coeffs, &fixed);
+        let mut best_lo = i128::MAX;
+        let mut best_hi = i128::MIN;
+        for mask in 0..(1usize << 6) {
+            let mut ok = true;
+            let mut lhs = 0i128;
+            for j in 0..6 {
+                let bit = ((mask >> j) & 1) as u8;
+                if fixed[j] < 2 && fixed[j] != bit {
+                    ok = false;
+                    break;
+                }
+                if bit == 1 {
+                    lhs += coeffs[j] as i128;
+                }
+            }
+            if ok {
+                if lhs < best_lo {
+                    best_lo = lhs;
+                }
+                if lhs > best_hi {
+                    best_hi = lhs;
+                }
+            }
+        }
+        assert_eq!((lo, hi), (best_lo, best_hi));
+    }
+
+    for _ in 0..500 {
+        let obj: [i128; 5] = core::array::from_fn(|_| draw(21) as i128 - 10);
+        let a: [[i64; 5]; 3] =
+            core::array::from_fn(|_| core::array::from_fn(|_| draw(15) as i64 - 7));
+        let rhs: [i128; 3] = core::array::from_fn(|_| draw(25) as i128 - 10);
+        let prices: [i128; 3] = core::array::from_fn(|_| draw(20) as i128);
+        let fixed: [u8; 5] = core::array::from_fn(|_| draw(3) as u8);
+        let rows = [0u32, 1, 2];
+        let gains: [i128; 5] =
+            core::array::from_fn(|j| dual_gain(obj[j], &prices, &rows, &[a[0][j], a[1][j], a[2][j]]));
+        let z_gains: [i128; 5] =
+            core::array::from_fn(|j| dual_gain(0, &prices, &rows, &[a[0][j], a[1][j], a[2][j]]));
+        let p_dot_b = prices[0] * rhs[0] + prices[1] * rhs[1] + prices[2] * rhs[2];
+        let bnd = branch_bound(p_dot_b, &gains, &fixed);
+        let f_bnd = branch_bound(p_dot_b, &z_gains, &fixed);
+        for mask in 0..(1usize << 5) {
+            let x: [u8; 5] = core::array::from_fn(|j| ((mask >> j) & 1) as u8);
+            if (0..5).any(|j| fixed[j] < 2 && fixed[j] != x[j]) {
+                continue;
+            }
+            let feasible = (0..3).all(|i| {
+                let lhs: i128 = (0..5).map(|j| a[i][j] as i128 * x[j] as i128).sum();
+                lhs <= rhs[i]
+            });
+            if feasible {
+                let val: i128 = (0..5).map(|j| obj[j] * x[j] as i128).sum();
+                assert!(val <= bnd);
+                assert!(0 <= f_bnd);
+            }
+        }
+    }
+}

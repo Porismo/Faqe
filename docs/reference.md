@@ -9,10 +9,11 @@ Commands, tasks, request fields and settings.
 | Command | What it does |
 | --- | --- |
 | `faqe catalog` | Print the request schema and one example of each task |
-| `faqe solve < request.json` | Solve the request on standard input |
-| `faqe judge < claim.json` | Rule on the claim on standard input |
-| `faqe example [TASK]` | Run the built-in example of one task, or of all eleven |
-| `faqe benchmark TASK` | Compare a task with its archive. `TASK` is a task name, `discovery` or `all` |
+| `faqe import FILE` | Translate a standard file (`.json`, `.gph`/`.rudy`, `.col`, `.mtx`, `.qubo`, `.opb`, `.lp`, `.cnf`, `.wcnf`, `.fcidump`, `.qasm`) into a canonical request JSON |
+| `faqe solve [FILE]` | Solve the request from `FILE` (any supported format) or standard input JSON |
+| `faqe judge [FILE]` | Rule on the claim JSON from `FILE` or standard input |
+| `faqe example [TASK]` | Run the built-in example of one task, or of all seventeen |
+| `faqe benchmark TASK` | Compare a task with its archive or offline control. `TASK` is a task name, `discovery` or `all` |
 | `faqe mcp` | Serve the Model Context Protocol over standard input and output |
 | `faqe --version` | Print the version |
 
@@ -65,12 +66,50 @@ Every request has a `task`. The table follows [catalog.json](../rust/catalog.jso
 | `group_testing` | `table` | list of `2` to `4096` integers | required |
 | | `shots` | integer from `1` to `128` | default `16` |
 | | `seed` | integer from `0` to 2⁶⁴ − 1 | default `0` |
+| `qubo` | `n` | integer from `1` to `4096` | required |
+| | `linear` | list of `[i, weight]` pairs | default `[]` |
+| | `quadratic` | list of `[u, v, weight]` triples | default `[]` |
+| | `terms` | list of `[[v0, ...], weight]` PUBO terms | default `[]` |
+| | `constant` | number up to ±10¹⁰⁰ | default `0` |
+| | `sense` | `max` or `min` | default `max` |
+| | `shots` | integer from `1` to `4096` | default `1000` |
+| | `seed` | integer from `0` to 2⁶⁴ − 1 | default `0` |
+| `ilp` | `n` | integer from `1` to `512` | required |
+| | `objective` | list of `n` signed integers up to ±10¹² | required |
+| | `constraints` | list of up to `512` `{coeffs, op, rhs}` objects (`<=`, `>=`, `==`) | default `[]` |
+| | `sense` | `max` or `min` | default `max` |
+| | `seed` | integer from `0` to 2⁶⁴ − 1 | default `0` |
+| `sat` | `n` | integer from `1` to `4096` | required |
+| | `clauses` | list of DIMACS hard clauses | default `[]` |
+| | `soft` | list of `[clause, weight]` weighted soft clauses | default `[]` |
+| `chemistry` | `fcidump` | raw FCIDUMP text string (up to 16 MiB) | optional |
+| | `norb`, `nelec`, `ms2` | explicit orbital count (`2..=64`), electrons and spin projection | if no `fcidump` |
+| | `core`, `one_body`, `two_body` | nuclear repulsion and 0-indexed integrals | default `0`, `[]`, `[]` |
+| | `max_determinants` | integer from `1` to `65536` | default `2048` |
+| | `epsilon` | Heat-Bath threshold from `1e-12` to `1.0` | default `1e-4` |
+| | `pt2` | boolean (Epstein-Nesbet PT2) | default `true` |
+| `circuit` | `qasm` | OpenQASM 2.0 source string (1–512 qubits) | required |
+| | `observable` | list of `{coeff, pauli}` terms | optional |
+| | `shots` | integer from `1` to `4096` | default `100` |
+| | `seed` | integer from `0` to 2⁶⁴ − 1 | default `0` |
+| | `method` | `auto`, `stabilizer`, `statevector`, `pauli` or `mps` | default `auto` |
+| | `truncation` | Pauli truncation threshold `0..=1` | default `1e-4` |
+| | `max_terms` | max active Pauli strings `1..=262144` | default `16384` |
+| | `max_bond` | MPS bond dimension `1..=256` | default `64` |
+| `hamiltonian` | `n` | integer from `1` to `64` | required |
+| | `terms` | list of `1` to `100000` `{coeff, pauli}` terms | required |
+| | `mode` | `ground_state` or `dynamics` | default `ground_state` |
+| | `times` | list of up to `4096` times (`0..=1e4`) | for `dynamics` |
+| | `observable` | list of `{coeff, pauli}` terms | default mean `Z` |
+| | `initial_state` | length-`n` binary state | default all `0` |
+| | `max_bond` | MPS bond dimension `1..=128` | default `32` |
+| | `dt` | TEBD Trotter step (`1e-4..=1.0`) | default `0.05` |
 
 Edges join vertices numbered from zero. In `backtracking`, a clause lists literals numbered from one, and a negative number negates the variable. A `table` has one entry per input, so its length is a power of two.
 
 ## Claim fields
 
-`faqe judge` takes a `request` for `maxcut`, `independent_set` or `knapsack` and a `claim` with at least one of these fields.
+`faqe judge` takes a `request` for `maxcut`, `independent_set`, `knapsack`, `qubo`, `ilp`, `sat` (weighted MaxSAT), `chemistry` or `hamiltonian` (`ground_state`) and a `claim` with at least one of these fields.
 
 | Field | Accepts |
 | --- | --- |

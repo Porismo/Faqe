@@ -162,6 +162,59 @@ pub(crate) fn set(n: usize, edges: &[(usize, usize)], answer: &mut [u8]) -> Opti
     )
 }
 
+/// The elimination order that proves the answer maximizes `sum l_i x_i + sum q_ij x_i x_j`.
+/// None if the graph or the range of its weights is out of reach.
+pub(crate) fn qubo(
+    n: usize,
+    linear: &[f64],
+    quad: &[Edge],
+    answer: &mut [u8],
+) -> Option<Vec<usize>> {
+    let mut low = i16::MAX;
+    for &w in linear
+        .iter()
+        .chain(quad.iter().map(|e| &e.2))
+        .filter(|&&w| w != 0.)
+    {
+        low = low.min(w.integer_decode().1);
+    }
+    if low == i16::MAX {
+        let order: Vec<_> = (0..n).collect();
+        return Some(order);
+    }
+    let mut total = 0i128;
+    let mut scale = |w: f64| -> Option<i128> {
+        if w == 0. {
+            return Some(0);
+        }
+        let (mantissa, exponent, sign) = w.integer_decode();
+        let shift = exponent - low;
+        if shift > 70 {
+            return None;
+        }
+        let mag = i128::from(mantissa) << shift;
+        total = total.checked_add(mag)?;
+        if total > (i128::MAX >> 3) {
+            return None;
+        }
+        Some(mag * i128::from(sign))
+    };
+    let mut gains = vec![0i128; n];
+    for (i, &w) in linear.iter().enumerate() {
+        gains[i] = scale(w)? * 2;
+    }
+    let mut edges = Vec::with_capacity(quad.len());
+    for &(u, v, w) in quad {
+        let q = scale(w)?;
+        if q != 0 {
+            gains[u] += q;
+            gains[v] += q;
+            edges.push((u, v, -q));
+        }
+    }
+    prove(edges, &gains, answer)
+}
+
 fn prove(mut edges: Vec<Exact>, gains: &[i128], answer: &mut [u8]) -> Option<Vec<usize>> {
     let n = gains.len();
     let steps = plan(n, &edges)?;

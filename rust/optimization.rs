@@ -7,7 +7,9 @@ mod anneal;
 mod cliques;
 mod conflicts;
 pub(crate) mod exact;
+pub(crate) mod ilp;
 mod prices;
+pub(crate) mod qubo;
 pub type Edge = (usize, usize, f64);
 
 fn row(bits: &[u64], n: usize, k: usize) -> impl Iterator<Item = u8> + '_ {

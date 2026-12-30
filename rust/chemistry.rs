@@ -4,6 +4,7 @@ use crate::kernels::nitrogen;
 use anyhow::{bail, ensure, Result};
 use nalgebra::{DMatrix, DVector};
 use std::f64::consts::SQRT_2;
+pub(crate) mod general;
 mod rhf;
 const N: usize = 16;
 pub const FRESH: usize = 208;
