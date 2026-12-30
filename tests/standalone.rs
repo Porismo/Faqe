@@ -788,8 +788,10 @@ fn cli_commands_and_errors() {
 
     // Unexpected trailing arguments fail immediately (before reading stdin) with JSON on stderr.
     for bad_args in [
-        &["solve", "examples/cut.json"][..],
-        &["judge", "claim.json"][..],
+        &["solve", "examples/cut.json", "extra"][..],
+        &["judge", "claim.json", "extra"][..],
+        &["import"][..],
+        &["import", "a.cnf", "extra"][..],
         &["catalog", "extra"][..],
         &["example", "maxcut", "extra"][..],
         &["--version", "extra"][..],
@@ -799,12 +801,12 @@ fn cli_commands_and_errors() {
         let out = run_bin(bin, bad_args, None, false);
         assert_eq!(out.status.code(), Some(2), "{bad_args:?}");
         let err: Value = serde_json::from_slice(&out.stderr).unwrap();
-        assert_eq!(err["error"], "unexpected argument", "{bad_args:?}");
+        assert!(err["error"].is_string(), "{bad_args:?}: {err}");
     }
 
-    // Even with an open pipe on stdin, `faqe solve file.json` must reject the arg immediately.
+    // Passing a nonexistent file fails immediately even with an open stdin pipe.
     let mut child = std::process::Command::new(bin)
-        .args(["solve", "examples/cut.json"])
+        .args(["solve", "no_such_input_file.json"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -813,6 +815,170 @@ fn cli_commands_and_errors() {
     let _keep_stdin_open = child.stdin.take();
     let status = child.wait().unwrap();
     assert_eq!(status.code(), Some(2));
+
+    // Passing an existing JSON file directly to `faqe solve FILE` works end-to-end.
+    let cut_file = run_bin(bin, &["solve", "examples/cut.json"], None, false);
+    assert!(cut_file.status.success());
+    let cut_out: Value = serde_json::from_slice(&cut_file.stdout).unwrap();
+    assert_eq!(cut_out["best"], 42.0);
+}
+
+#[test]
+fn universal_engines_and_dual_bound_judging() {
+    // 1. QUBO exact minimization + dense QUBO certified dual-bound impossible ruling.
+    let q_min = json!({
+        "task": "qubo",
+        "n": 3,
+        "constant": 2.0,
+        "linear": [[0, -3.0], [1, -4.0], [2, 1.0]],
+        "quadratic": [[0, 1, 5.0], [1, 2, -2.0]],
+        "sense": "min"
+    });
+    let out = solve(q_min.clone()).unwrap();
+    assert_eq!(out["best"], -3.0);
+    assert_eq!(out["bound"], -3.0);
+    assert_eq!(
+        judge(json!({"request": q_min, "claim": {"value": -4.0}})).unwrap()["verdict"],
+        "impossible"
+    );
+    assert_eq!(
+        judge(json!({"request": q_min, "claim": {"value": -3.0}})).unwrap()["verdict"],
+        "best_possible"
+    );
+    assert_eq!(
+        judge(json!({"request": q_min, "claim": {"value": 0.0}})).unwrap()["verdict"],
+        "beaten"
+    );
+
+    // Dense 36-variable QUBO where treewidth is out of reach: dual_bound still certifies impossible!
+    let mut draw = numbers(4242);
+    let mut quad = Vec::new();
+    for i in 0..36 {
+        for j in (i + 1)..36 {
+            let w = if draw(2) == 0 { 1.0 } else { -1.0 } * (1.0 + draw(3) as f64);
+            quad.push(json!([i, j, w]));
+        }
+    }
+    let dense_qubo = json!({
+        "task": "qubo",
+        "n": 36,
+        "linear": (0..36).map(|i| json!([i, draw(5) as f64 - 2.0])).collect::<Vec<_>>(),
+        "quadratic": quad,
+        "sense": "max",
+        "shots": 64
+    });
+    let dq = solve(dense_qubo.clone()).unwrap();
+    assert!(dq["proof"]["dual_bound"].is_object());
+    let bnd = dq["bound"].as_f64().unwrap();
+    assert!(bnd >= dq["best"].as_f64().unwrap());
+    let ruled = judge(json!({"request": dense_qubo, "claim": {"value": bnd + 1.0}})).unwrap();
+    assert_eq!(ruled["verdict"], "impossible");
+
+    // 2. 0-1 ILP Farkas infeasibility + judge ruling.
+    let unsat_ilp = json!({
+        "task": "ilp",
+        "n": 2,
+        "objective": [5, 7],
+        "constraints": [
+            {"coeffs": [[0, 1], [1, 1]], "op": ">=", "rhs": 2},
+            {"coeffs": [[0, 1], [1, 1]], "op": "<=", "rhs": 1}
+        ]
+    });
+    let iu = solve(unsat_ilp.clone()).unwrap();
+    assert_eq!(iu["status"], "infeasible");
+    assert!(iu["proof"]["farkas"].is_array());
+    assert_eq!(
+        judge(json!({"request": unsat_ilp, "claim": {"value": 1}})).unwrap()["verdict"],
+        "impossible"
+    );
+
+    // 3. SAT RUP UNSAT + Weighted MaxSAT judge.
+    let php = json!({
+        "task": "sat",
+        "n": 6,
+        "clauses": [[1,2],[3,4],[5,6],[-1,-3],[-1,-5],[-3,-5],[-2,-4],[-2,-6],[-4,-6]]
+    });
+    let su = solve(php).unwrap();
+    assert_eq!(su["status"], "unsat");
+    assert_eq!(
+        su["proof"]["rup"].as_array().unwrap().last().unwrap(),
+        &json!([])
+    );
+
+    let ms = catalog()["examples"]["sat"].clone();
+    assert_eq!(
+        judge(json!({"request": ms, "claim": {"value": 6}})).unwrap()["verdict"],
+        "impossible"
+    );
+    assert_eq!(
+        judge(json!({"request": ms, "claim": {"answer": [1, 0, 0], "value": 5}})).unwrap()
+            ["verdict"],
+        "best_possible"
+    );
+
+    // 4. Chemistry & Hamiltonian exact ground-state judging.
+    let chem_req = catalog()["examples"]["chemistry"].clone();
+    let chem_out = solve(chem_req.clone()).unwrap();
+    let e_h2 = chem_out["energy_hartree"].as_f64().unwrap();
+    assert_eq!(
+        judge(json!({"request": chem_req, "claim": {"value": e_h2 - 0.1}})).unwrap()["verdict"],
+        "impossible"
+    );
+    assert_eq!(
+        judge(json!({"request": chem_req, "claim": {"value": e_h2 + 0.1}})).unwrap()["verdict"],
+        "beaten"
+    );
+
+    let ham_req = catalog()["examples"]["hamiltonian"].clone();
+    let ham_out = solve(ham_req.clone()).unwrap();
+    let e_ham = ham_out["energy"].as_f64().unwrap();
+    assert_eq!(
+        judge(json!({"request": ham_req, "claim": {"value": e_ham - 0.1}})).unwrap()["verdict"],
+        "impossible"
+    );
+    assert_eq!(
+        judge(json!({"request": ham_req, "claim": {"value": e_ham}})).unwrap()["verdict"],
+        "best_possible"
+    );
+
+    // 5. Standard file-format intake across all supported formats.
+    let formats = [
+        ("gph", "3 2\n1 2 1.5\n2 3 2.5\n", "maxcut"),
+        ("col", "p edge 3 2\ne 1 2\ne 2 3\n", "independent_set"),
+        (
+            "mtx",
+            "%%MatrixMarket matrix coordinate real symmetric\n2 2 3\n1 1 -1.0\n2 2 -2.0\n1 2 3.0\n",
+            "qubo",
+        ),
+        (
+            "qubo",
+            "p qubo 0 2 2 1\n0 0 -1.0\n1 1 -2.0\n0 1 3.0\n",
+            "qubo",
+        ),
+        (
+            "opb",
+            "* test\nmin: +2 x1 -3 x2 ;\n+1 x1 +1 x2 >= 1 ;\n",
+            "ilp",
+        ),
+        (
+            "lp",
+            "Maximize\n obj: 3 x0 + 2 x1\nSubject To\n c1: x0 + x1 <= 1\nBinary\n x0 x1\nEnd\n",
+            "ilp",
+        ),
+        ("cnf", "p cnf 2 2\n1 2 0\n-1 2 0\n", "sat"),
+        ("wcnf", "p wcnf 2 3 10\n10 -1 -2 0\n3 1 0\n4 2 0\n", "sat"),
+        (
+            "qasm",
+            "OPENQASM 2.0;\nqreg q[2];\nh q[0];\ncx q[0], q[1];\n",
+            "circuit",
+        ),
+    ];
+    for (fmt, body, expected_task) in formats {
+        let req = faqe::import_str(fmt, body).unwrap();
+        assert_eq!(req["task"], expected_task, "format {fmt}");
+        let res = solve(req).unwrap();
+        assert_eq!(res["task"], expected_task, "solve format {fmt}");
+    }
 }
 
 #[test]

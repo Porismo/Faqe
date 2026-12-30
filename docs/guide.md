@@ -60,13 +60,19 @@ $ echo '{"task":"maxcut","n":3,"edges":[[0,1,1],[1,2,2]],"seed":7}' | faqe solve
 
 The middle vertex is on one side and both ends are on the other. Both edges cross, so the weights add up to 3. The proof shows that no cut weighs more.
 
-`faqe catalog` prints the schema and one request for each task. Save a request as `request.json`, change it and run `faqe solve < request.json`. The [reference](reference.md#request-fields) lists every field.
+`faqe catalog` prints the schema and one request for each task. Save a request as `request.json`, change it and run `faqe solve < request.json` or `faqe solve request.json`. You can also pass standard scientific and optimization files directly — `.gph`/`.rudy`, `.col`, `.mtx`, `.qubo`, `.opb`, `.lp`, `.cnf`, `.wcnf`, `.fcidump` and `.qasm` — to `faqe solve FILE` or inspect the translated JSON with `faqe import FILE`. The [reference](reference.md#request-fields) lists every field.
 
 ## What each task returns
 
 | Tasks | Result |
 | --- | --- |
 | `maxcut`, `independent_set`, `knapsack` | A solution and its score, with a proof that none is better when the problem is within reach |
+| `qubo` | A binary QUBO/PUBO solution, its score, a certified `bound` and either an exact proof (`elimination_order` or `exhaustive`) or a polynomial-time `dual_bound` certificate |
+| `ilp` | Status (`optimal`, `infeasible`, `feasible`, `unknown`), score, certified integer `bound`, solution and proof (`farkas`, `prices` or `bound_prices`) |
+| `sat` | For decision SAT: `sat` with verified model or `unsat` with RUP proof; for weighted MaxSAT: `best`, certified upper `bound`, `assignment` and cascade-core RUP proof |
+| `chemistry` | General 64-orbital FCIDUMP variational energy (`energy_hartree`), Epstein-Nesbet `energy_pt2`, `hf_energy` and `exact` FCI flag |
+| `circuit` | OpenQASM 2.0 expectation value, shot counts, chosen backend (`stabilizer`, `statevector`, `pauli` or `mps`) and certified `error_bound` |
+| `hamiltonian` | Ground-state energy (`lanczos` or 1D `dmrg`) or real-time observable trajectory (`krylov` or 1D `tebd`) for arbitrary Pauli Hamiltonians |
 | `spin` | Magnetization over time after an Ising quench, with an error bound |
 | `nitrogen` | Selected configuration interaction energy of N₂ in hartree |
 | `rcs` | Counts from a clipped random-circuit distribution, with bit zero on the right |
@@ -82,7 +88,7 @@ The [algorithm pages](algorithms/) state the guarantee of each solver and the ev
 
 ## Check an answer
 
-For nine of the eleven tasks nobody has to trust FAQE. The [checker](../verification/proof.py) confirms an answer from the request alone. It needs only Python and runs no FAQE code.
+For twelve of the seventeen tasks nobody has to trust FAQE. The [checker](../verification/proof.py) confirms an answer from the request alone. It needs only Python and runs no FAQE code.
 
 ```sh
 faqe solve < request.json > answer.json
@@ -96,6 +102,9 @@ It prints `Proven. No cut weighs more than 3.0.` for the path above. If anything
 | `maxcut` | No cut weighs more |
 | `independent_set` | No independent set is larger |
 | `knapsack` | No packing is worth more |
+| `qubo` | No assignment beats `best` (exact) or `bound` (`dual_bound`) |
+| `ilp` | No feasible assignment beats `best`/`bound`, or none exists (`farkas` / `prices`) |
+| `sat` | Model satisfies clauses, RUP refutes formula, or cascade-core RUP proves MaxSAT `bound` |
 | `backtracking` | The assignment satisfies every clause, or no assignment does |
 | `polynomial_learning` | The polynomial gives the whole table |
 | `simon` | The table has this period and no other |
@@ -103,7 +112,7 @@ It prints `Proven. No cut weighs more than 3.0.` for the path above. If anything
 | `spin` | No value is off by more than `error_bound` |
 | `amplitude_estimation` | The estimate is within `error_bound` of the exact probability |
 
-It cannot check `nitrogen`, which would take the whole wavefunction, or `rcs`, whose answer is a random sample.
+It cannot check `nitrogen`, `chemistry`, `hamiltonian`, `circuit` or `rcs` without running a full wavefunction or sampling simulation.
 
 The first three tasks return a `proof`: an order in which to remove or try the vertices, or a price for each resource. It lets the checker repeat the exact search quickly. A wrong proof cannot make a wrong answer pass.
 
@@ -111,7 +120,7 @@ The first three tasks return a `proof`: an order in which to remove or try the v
 
 ## Judge a claim
 
-`faqe judge` rules on an answer from anywhere, such as a paper, a quantum computer or another solver. It takes one object with a `request` for `maxcut`, `independent_set` or `knapsack` and a `claim`. The claim is an `answer` in the form that `faqe solve` returns, its `value` or both.
+`faqe judge` rules on an answer from anywhere, such as a paper, a quantum computer or another solver. It takes one object with a `request` for `maxcut`, `independent_set`, `knapsack`, `qubo`, `ilp`, `sat` (weighted MaxSAT), `chemistry` or `hamiltonian` (`ground_state`) and a `claim`. The claim is an `answer` in the form that `faqe solve` returns, its `value` or both. For `qubo`, `ilp` and `sat`, polynomial-time dual bounds and infeasibility certificates can rule a claim `impossible` even when exact search is out of reach.
 
 ```console
 $ echo '{"request":{"task":"independent_set","n":5,"edges":[[0,1],[1,2],[2,3],[3,4]]},"claim":{"answer":[1,3]}}' | faqe judge

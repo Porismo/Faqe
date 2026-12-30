@@ -1,6 +1,6 @@
 # FAQE
 
-FAQE runs eleven classical solvers on a laptop and scores them against archived results from quantum hardware, for researchers and engineers who want to know what a quantum result is worth.
+FAQE runs seventeen classical solvers on a laptop — eleven benchmarked against archived results from quantum hardware and six universal engines covering QUBO/PUBO, 0-1 ILP, CDCL SAT/MaxSAT, general FCIDUMP chemistry, OpenQASM 2.0 circuits and Pauli Hamiltonians — for researchers and engineers who want to know what a quantum result is worth.
 
 ## Why FAQE?
 
@@ -63,15 +63,16 @@ The first prints `"best":6.0` for a graph with four vertices. The second takes a
 
 | To | Run |
 | --- | --- |
-| Solve your own input | `faqe solve < request.json` |
-| Judge an answer that someone else claims | `faqe judge < claim.json` |
+| Solve your own JSON or standard format file | `faqe solve [FILE]` or `faqe solve < request.json` |
+| Convert `.gph`, `.col`, `.mtx`, `.qubo`, `.lp`, `.opb`, `.cnf`, `.wcnf`, `.fcidump`, `.qasm` to JSON | `faqe import FILE` |
+| Judge an answer that someone else claims | `faqe judge [FILE]` or `faqe judge < claim.json` |
 | See the request format and an example of each task | `faqe catalog` |
-| Try all eleven tasks | `faqe example` |
+| Try all seventeen tasks | `faqe example` |
 | Check an answer without FAQE | `python verification/proof.py request.json answer.json` |
 | Compare every task with its archive | `faqe benchmark all` |
 | Serve the solvers to an agent | `faqe mcp` |
 
-The tasks are `maxcut`, `independent_set`, `knapsack`, `spin`, `nitrogen`, `rcs`, `backtracking`, `polynomial_learning`, `simon`, `amplitude_estimation` and `group_testing`. The first three prove that no answer is better when the problem is within reach, so `faqe judge` can [rule on a claim](docs/guide.md#judge-a-claim) about them. For all tasks but `nitrogen` and `rcs`, a [checker](docs/guide.md#check-an-answer) confirms an answer without FAQE.
+The eleven benchmarked tasks are `maxcut`, `independent_set`, `knapsack`, `spin`, `nitrogen`, `rcs`, `backtracking`, `polynomial_learning`, `simon`, `amplitude_estimation` and `group_testing`. Six universal engines extend FAQE to arbitrary inputs: `qubo` (QUBO/Ising/higher-order PUBO with certified dual bounds), `ilp` (signed 0-1 integer linear programming with LP duals and Farkas certificates), `sat` (CDCL SAT and core-guided weighted MaxSAT with RUP proofs), `chemistry` (64-orbital FCIDUMP exact FCI and Heat-Bath Selected CI + PT2), `circuit` (4-tier OpenQASM 2.0 simulator: Clifford stabilizer, statevector, Sparse Pauli Propagation and 1D MPS) and `hamiltonian` (exact Lanczos/Krylov and 1D MPS DMRG/TEBD). `faqe judge` can [rule on claims](docs/guide.md#judge-a-claim) across `maxcut`, `independent_set`, `knapsack`, `qubo`, `ilp`, `sat` (MaxSAT), `chemistry` and `hamiltonian`. For twelve of the seventeen tasks, the standalone [checker](docs/guide.md#check-an-answer) confirms answers and verdicts without FAQE.
 
 **Full documentation:** [Guide](docs/guide.md) · [Reference](docs/reference.md) · [All pages](docs/README.md)
 

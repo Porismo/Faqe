@@ -2,6 +2,15 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::io::Read;
+use std::path::Path;
+
+fn read_stdin_json() -> Result<Value> {
+    let mut bytes = Vec::new();
+    std::io::stdin().take(16 << 20).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() < 16 << 20, "request too large");
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 fn execute() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
@@ -14,17 +23,36 @@ fn execute() -> Result<()> {
             ensure!(args.next().is_none(), "unexpected argument");
             return faqe::serve();
         }
-        "solve" | "judge" => {
+        "import" => {
+            let file = args.next().context("supply a file path to import")?;
             ensure!(args.next().is_none(), "unexpected argument");
-            let mut bytes = Vec::new();
-            std::io::stdin().take(16 << 20).read_to_end(&mut bytes)?;
-            ensure!(bytes.len() < 16 << 20, "request too large");
-            let input = serde_json::from_slice(&bytes)?;
-            if command == "solve" {
-                faqe::solve(input)?
-            } else {
-                faqe::judge(input)?
-            }
+            faqe::import_path(Path::new(&file))?
+        }
+        "solve" => {
+            let file = args.next();
+            ensure!(args.next().is_none(), "unexpected argument");
+            let input = match file {
+                Some(path) => faqe::import_path(Path::new(&path))?,
+                None => read_stdin_json()?,
+            };
+            faqe::solve(input)?
+        }
+        "judge" => {
+            let file = args.next();
+            ensure!(args.next().is_none(), "unexpected argument");
+            let input = match file {
+                Some(path) => {
+                    let p = Path::new(&path);
+                    let f = std::fs::File::open(p)
+                        .with_context(|| format!("failed to open '{}'", p.display()))?;
+                    let mut bytes = Vec::new();
+                    f.take(16 << 20).read_to_end(&mut bytes)?;
+                    ensure!(bytes.len() < 16 << 20, "request too large");
+                    serde_json::from_slice(&bytes)?
+                }
+                None => read_stdin_json()?,
+            };
+            faqe::judge(input)?
         }
         "example" => {
             let name = args.next().unwrap_or("all".to_owned());
@@ -75,10 +103,10 @@ fn execute() -> Result<()> {
         }
         "--help" | "-h" => {
             ensure!(args.next().is_none(), "unexpected argument");
-            println!("faqe catalog | solve < request.json | judge < claim.json | example [task] | benchmark task [--width n] [--backend auto|fresh] | mcp | --version");
+            println!("faqe catalog | import FILE | solve [FILE] | judge [FILE] | example [task] | benchmark task [--width n] [--backend auto|fresh] | mcp | --version");
             return Ok(());
         }
-        _ => bail!("expected catalog, solve, judge, example, benchmark or mcp"),
+        _ => bail!("expected catalog, import, solve, judge, example, benchmark or mcp"),
     };
     println!("{answer}");
     Ok(())

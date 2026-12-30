@@ -27,9 +27,16 @@ pub fn benchmark(name: &str, width: Option<usize>, backend: &str) -> Result<Valu
         "nitrogen" => nitrogen()?,
         "rcs" => circuits::archive::benchmark(width)?,
         "discovery" => {
-            json!({"mode":"suite","results":TASKS[6..].iter().map(|t|benchmark(t,None,"auto")).collect::<Result<Vec<_>>>()?})
+            json!({"mode":"suite","results":TASKS[6..11].iter().map(|t|benchmark(t,None,"auto")).collect::<Result<Vec<_>>>()?})
         }
-        t if TASKS.contains(&t) => discovery::run(t)?,
+        "backtracking"
+        | "polynomial_learning"
+        | "simon"
+        | "amplitude_estimation"
+        | "group_testing" => discovery::run(name)?,
+        "qubo" | "ilp" | "sat" | "chemistry" | "circuit" | "hamiltonian" => {
+            universal_control(name)?
+        }
         _ => bail!("unknown benchmark"),
     };
     report["task"] = json!(name);
@@ -233,4 +240,28 @@ fn nitrogen() -> Result<Value> {
     Ok(
         json!({"cases":24,"metric":"mae_millihartree","local":errors[0],"hardware":errors[1],"reference":0.0,"reference_method":"archived FCI","energies":energies,"correlation_recovered":{"local":recovered[0],"hardware":recovered[1]}}),
     )
+}
+
+fn universal_control(name: &str) -> Result<Value> {
+    let out = crate::example(name)?;
+    let passed = match name {
+        "qubo" => out["proof"].is_object() && out["best"] == out["bound"],
+        "ilp" => out["status"] == "optimal" && out["proof"].is_object(),
+        "sat" => out["status"] == "optimal" && out["proof"].is_object(),
+        "chemistry" => out["exact"] == true && out["converged"] == true,
+        "circuit" => out["error_bound"].as_f64().is_some_and(|e| e <= 1e-9),
+        "hamiltonian" => out["exact"] == true && out["converged"] == true,
+        _ => false,
+    };
+    ensure!(passed, "universal control failed for {name}");
+    Ok(json!({
+        "mode": "control",
+        "cases": 1,
+        "metric": "pass_rate",
+        "local": 1.0,
+        "hardware": null,
+        "evidence": "no_matching_hardware",
+        "reference": 1.0,
+        "reference_method": "offline certified control example",
+    }))
 }

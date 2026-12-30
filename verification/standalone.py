@@ -285,15 +285,29 @@ def audit():
                 "benchmark",
             }
             catalog = (await c.call_tool("catalog", {})).structuredContent
-            check(faqe.catalog(), catalog)
+            old_catalog = faqe.catalog()
+            # Every 0.2.4 definition, discriminator mapping, oneOf entry and example stays intact.
+            check(old_catalog["examples"], catalog["examples"])
+            check(old_catalog["schema"]["$defs"], catalog["schema"]["$defs"])
+            check(
+                old_catalog["schema"]["discriminator"],
+                catalog["schema"]["discriminator"],
+            )
+            check(
+                old_catalog["schema"]["oneOf"],
+                catalog["schema"]["oneOf"][: len(old_catalog["schema"]["oneOf"])],
+            )
             for name, req in catalog["examples"].items():
                 result = await c.call_tool("solve", {"request": req})
                 assert not result.isError, (name, result.content)
-                if name != "nitrogen":
-                    claim = compare(req, result.structuredContent)
-                    assert claim == (name != "rcs")
-                else:
-                    assert -110 < result.structuredContent["energy_hartree"] < -108
+                if name in old_catalog["examples"]:
+                    if name != "nitrogen":
+                        claim = compare(req, result.structuredContent)
+                        assert claim == (name != "rcs")
+                    else:
+                        assert -110 < result.structuredContent["energy_hartree"] < -108
+                elif name in CHECKS:
+                    prove(req, result.structuredContent)
             invalid = await c.call_tool(
                 "solve", {"request": dict(task="maxcut", n=True, edges=[])}
             )
@@ -313,7 +327,7 @@ def audit():
     def native(*args):
         return json.loads(subprocess.check_output([BINARY, *args]))
 
-    assert len(native("example")) == 11
+    assert len(native("example")) == 17
     # Fixed bond data isolates selected CI from the choice of fresh orbitals.
     energy = native("benchmark", "nitrogen")["energies"]
     delta = []
