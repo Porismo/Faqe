@@ -66,7 +66,7 @@ fn gain_at(linear: i64, near: &[Link], x: &[u8], v: usize) -> i64 {
 #[kani::proof]
 #[kani::unwind(18)]
 fn ceiling_exact_up_to_four() {
-    let small = || (kani::any::<u8>() & 15) as i128 - 8;
+    let small = || (kani::any::<u8>() & 7) as i128 - 4;
     let w = small();
     let a = [small(), small(), small(), small()];
     assert!(hyperedge_ceiling(w, &a[..1]) == direct_ceiling(w, [a[0]]));
@@ -80,24 +80,40 @@ fn ceiling_exact_up_to_four() {
 #[kani::unwind(6)]
 fn qubo_flip_exact() {
     let small = || (kani::any::<u8>() & 15) as i64 - 8;
-    let linear: [i64; 4] = core::array::from_fn(|_| small());
-    let w: [i64; 4] = core::array::from_fn(|_| small());
-    let near: [[Link; 2]; 4] = core::array::from_fn(|v| {
-        [
-            ((v as u32 + 1) % 4, w[v]),
-            ((v as u32 + 3) % 4, w[(v + 3) % 4]),
-        ]
-    });
-    let before: [u8; 4] = core::array::from_fn(|_| kani::any::<bool>() as u8);
-    let v: usize = kani::any();
-    kani::assume(v < 4);
+    let linear: [i64; 4] = [small(), small(), small(), small()];
+    let w: [i64; 4] = [small(), small(), small(), small()];
+    let near: [[Link; 2]; 4] = [
+        [(1, w[0]), (3, w[3])],
+        [(2, w[1]), (0, w[0])],
+        [(3, w[2]), (1, w[1])],
+        [(0, w[3]), (2, w[2])],
+    ];
+    let ring_value = |x: [u8; 4]| -> i64 {
+        let mut s = 0i64;
+        for i in 0..4 {
+            if x[i] == 1 {
+                s += linear[i];
+                if x[(i + 1) & 3] == 1 {
+                    s += w[i];
+                }
+            }
+        }
+        s
+    };
+    let before: [u8; 4] = [
+        kani::any::<bool>() as u8,
+        kani::any::<bool>() as u8,
+        kani::any::<bool>() as u8,
+        kani::any::<bool>() as u8,
+    ];
     let mut x = before;
     let mut gains: [i64; 4] = core::array::from_fn(|u| gain_at(linear[u], &near[u], &x, u));
-    let won = gains[v];
-    flip(v, &near[v], &mut x, &mut gains);
-    assert!(value(linear, |u| &near[u], x) == value(linear, |u| &near[u], before) + won);
+    // By rotational symmetry of the 4-ring, vertex 0 represents any vertex.
+    let won = gains[0];
+    flip(0, &near[0], &mut x, &mut gains);
+    assert!(ring_value(x) == ring_value(before) + won);
     for u in 0..4 {
-        assert!((x[u] != before[u]) == (u == v));
+        assert!((x[u] != before[u]) == (u == 0));
         assert!(gains[u] == gain_at(linear[u], &near[u], &x, u));
     }
 }

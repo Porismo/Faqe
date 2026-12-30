@@ -28,6 +28,6 @@ The kernel allocates no heap storage. The solver stores clauses, two-watched-lit
 
 ## Evidence
 
-The [contract harness](../../verification/contracts/sat.rs) proves with Kani that `inspect_clause` is sound across all non-tautological 4-literal clauses, all 3-valued partial assignments and all total completions. Its executable `oracle` test exhaustively validates all 3⁴ = 81 partial assignments against all 2⁴ = 16 total completions across 2,000 random clauses.
+The [contract harness](../../verification/contracts/sat.rs) proves with Kani that `inspect_clause` is sound across all non-tautological 3-literal clauses, all 3-valued partial assignments and all total completions. Its executable `oracle` test exhaustively validates all 3⁴ = 81 partial assignments against all 2⁴ = 16 total completions across 2,000 random clauses.
 
 The independent [checker](../../verification/proof.py) implements a standalone pure-Python RUP verifier and MaxSAT cascade-core checker, verifying every SAT model, RUP refutation, MaxSAT upper bound and `faqe judge` verdict without running FAQE code.

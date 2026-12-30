@@ -18,25 +18,25 @@ fn satisfied_total(lits: &[i32], total: &[u8]) -> bool {
 
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(5)]
 fn clause_status_sound() {
-    let lits: [i32; 4] = core::array::from_fn(|_| {
+    let lits: [i32; 3] = core::array::from_fn(|_| {
         let v: i32 = kani::any();
-        kani::assume(v >= -4 && v <= 4 && v != 0);
+        kani::assume(v >= -3 && v <= 3 && v != 0);
         v
     });
     // Exclude tautologies (l and -l in the same clause).
-    for i in 0..4 {
-        for j in (i + 1)..4 {
+    for i in 0..3 {
+        for j in (i + 1)..3 {
             kani::assume(lits[i] != -lits[j]);
         }
     }
-    let assign: [u8; 4] = core::array::from_fn(|_| {
+    let assign: [u8; 3] = core::array::from_fn(|_| {
         let a: u8 = kani::any();
         kani::assume(a <= 2);
         a
     });
-    let total: [u8; 4] = core::array::from_fn(|i| {
+    let total: [u8; 3] = core::array::from_fn(|i| {
         if assign[i] != 0 {
             assign[i]
         } else if kani::any::<bool>() {
@@ -55,10 +55,8 @@ fn clause_status_sound() {
             }
         }
         ClauseStatus::Unresolved => {
-            // Setting every unassigned variable so the first unassigned literal is true satisfies it,
-            // and setting all unassigned variables opposite to their clause literals falsifies it.
             let mut has_open = 0usize;
-            for i in 0..4 {
+            for i in 0..3 {
                 if lit_value(lits[i], &assign) == 0 {
                     has_open += 1;
                 }

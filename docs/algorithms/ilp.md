@@ -26,6 +26,6 @@ The kernel allocates no heap storage. The solver stores dense and sparse row/col
 
 ## Evidence
 
-The [contract harness](../../verification/contracts/ilp.rs) proves with Kani that `row_limits` brackets every binary completion and is attained on 4-variable signed rows, and that `dual_gain` and `branch_bound` satisfy both Lagrangian upper-bound soundness and Farkas infeasibility soundness for 2-variable, 2-constraint signed ILPs with coefficients in `[-4, 3]` and prices in `[0, 7]`. Its `oracle` test exhaustively verifies both properties across 1,500 random signed instances.
+The [contract harness](../../verification/contracts/ilp.rs) proves with Kani that `row_limits` brackets every binary completion and is attained on 3-variable signed rows (`[-8, 7]`), and that `dual_gain` and `branch_bound` satisfy both Lagrangian upper-bound soundness and Farkas infeasibility soundness for 2-variable, 2-constraint signed ILPs with coefficients in `[-4, 3]` and prices in `[0, 3]`. Its `oracle` test exhaustively verifies both properties across 1,500 random signed instances.
 
 The independent [checker](../../verification/proof.py) verifies `farkas`, `bound_prices` and `prices` proofs in exact Python `Fraction` arithmetic, including certified `impossible` rulings in `faqe judge`.
