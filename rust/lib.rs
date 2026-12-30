@@ -5,6 +5,13 @@ mod circuits;
 pub use circuits::archive as rcs;
 mod discovery;
 mod judge;
+// Keep Kani-proven #![no_std] kernels untouched for Kani 0.68.0 toolchain compatibility.
+#[allow(
+    clippy::manual_is_multiple_of,
+    clippy::manual_isolate_lowest_one,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::needless_range_loop
+)]
 #[path = "../src/faqe/native/kernels.rs"]
 mod kernels;
 #[allow(dead_code)]
@@ -20,6 +27,7 @@ pub use server::serve;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 
 pub const TASKS: [&str; 11] = [
     "maxcut",
@@ -36,7 +44,12 @@ pub const TASKS: [&str; 11] = [
 ];
 
 pub fn catalog() -> Value {
-    serde_json::from_str(include_str!("catalog.json")).expect("embedded FAQE catalog")
+    static CATALOG: OnceLock<Value> = OnceLock::new();
+    CATALOG
+        .get_or_init(|| {
+            serde_json::from_str(include_str!("catalog.json")).expect("embedded FAQE catalog")
+        })
+        .clone()
 }
 pub fn example(task: &str) -> Result<Value> {
     let mut data = catalog();
@@ -171,7 +184,7 @@ pub fn solve(input: Value) -> Result<Value> {
             let mut y = vec![0.; times.len()];
             ensure!(
                 kernels::spin::simulation(n, &times, &mut y, f64::sin_cos, f64::sqrt),
-                "expected even spin count in 2..256"
+                "expected even spin count in 2..=256"
             );
             // The rounding errors add up to less than this. See docs/algorithms/spin.md.
             let bound = (1. + times.iter().fold(0., |a, &t| f64::max(a, t))) * 2f64.powi(-46);

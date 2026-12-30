@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 #[derive(Deserialize)]
@@ -29,8 +30,10 @@ fn check(data: &[u8], sha: &str) -> Result<()> {
     Ok(())
 }
 fn store(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(path.parent().context("missing parent")?)?;
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
     let mut f = std::fs::File::create_new(&tmp)?;
     let result = std::io::Write::write_all(&mut f, bytes).and_then(|_| std::fs::rename(&tmp, path));
     if result.is_err() {
@@ -160,7 +163,7 @@ mod tests {
             for status in statuses {
                 let (mut stream, _) = server.accept().unwrap();
                 count.fetch_add(1, Ordering::SeqCst);
-                stream.read(&mut [0; 4096]).unwrap();
+                let _ = stream.read(&mut [0; 4096]).unwrap();
                 let head = format!("HTTP/1.1 {status} \r\ncontent-length: 3\r\n");
                 write!(stream, "{head}connection: close\r\n\r\ncut").unwrap();
             }

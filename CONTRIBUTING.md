@@ -19,7 +19,7 @@ Merging needs an approval from someone other than the last person to push.
 
 ## Checks
 
-Every pull request and push to `main` runs the essential checks on Linux in a few minutes. They cover formatting, the Rust tests, the Python tests with the native test of every algorithm contract, and the verdict on every published hardware claim. The quickest of them locally is:
+Every pull request and push to `main` runs the essential checks on Linux in a few minutes. They cover formatting, Clippy, the Rust tests (including CLI and MCP), the Python tests with the native test of every algorithm contract, and the verdict on every published hardware claim. The quickest of them locally is:
 
 ```sh
 cargo test --release --locked

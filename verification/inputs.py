@@ -1,4 +1,4 @@
-"""Freeze generated inputs and measured aggregates from 0.2.4, never FAQE answers."""
+"""Freeze generated control inputs from 0.2.4, never FAQE answers or external archives."""
 
 import gzip
 import json
@@ -20,17 +20,6 @@ def schema():
 
 
 def export():
-    aria = db._simon()
-    forte = db._amplitude()
-    circuits = {}
-    for row in forte["runs"]:
-        name = row["circuit"]
-        if name not in circuits:
-            n = int(name[3:5])
-            circuits[name] = dict(
-                state=db._forte_state(name, n), bits=n - 2, repetitions=0
-            )
-        circuits[name]["repetitions"] += 1
     return dict(
         sudoku=[db._sudoku(i)[0][1] for i in range(1, 10)],
         cnfs=list(db._cnfs()),
@@ -38,10 +27,6 @@ def export():
             [args[0].tolist(), args[1], target] for args, target in db._nonlinear()
         ],
         varied=[[args[0], args[1], args[2], target] for args, target in db._varied()],
-        aria=[r["hardware"] for r in aria["runs"]],
-        forte=list(circuits.values()),
-        forte_hardware=forte["hardware"],
-        forte_shots=forte["shots"],
         offgrid=[v.tolist() for v in db._off_grid()],
     )
 

@@ -74,7 +74,7 @@ pub fn simon(table: &[u32], shots: usize, seed: u64) -> Result<Value> {
         .skip(1)
         .find(|(_, x)| **x == table[0])
         .map_or(0, |(i, _)| i);
-    let pivot = p & p.wrapping_neg();
+    let pivot = p.isolate_lowest_one();
     let mut seen = HashSet::with_capacity(table.len() >> usize::from(p != 0));
     for (i, &label) in table.iter().enumerate() {
         if i & pivot == 0 {
@@ -236,7 +236,7 @@ impl Walk {
     fn response(&mut self, id: usize, weight: usize) -> Result<Vec<u8>> {
         let mut out = vec![0; 8 * self.steps];
         if id < 2 {
-            for (i, v) in out.chunks_exact_mut(8).enumerate() {
+            for (i, v) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 let x: f64 = if i == 0 {
                     1.
                 } else if id == 0 && i % 2 == 1 {
@@ -244,7 +244,7 @@ impl Walk {
                 } else {
                     2.
                 };
-                v.copy_from_slice(&x.to_ne_bytes());
+                *v = x.to_ne_bytes();
             }
         } else {
             let [a, b] = self.pairs[id];
@@ -288,9 +288,11 @@ impl Walk {
             &owned
         };
         let p = row
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .enumerate()
-            .map(|(i, b)| f64::from_ne_bytes(b.try_into().unwrap()) * (self.steps - i) as f64)
+            .map(|(i, b)| f64::from_ne_bytes(*b) * (self.steps - i) as f64)
             .sum::<f64>()
             / (self.steps * self.steps) as f64;
         ensure!(

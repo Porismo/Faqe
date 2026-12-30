@@ -150,11 +150,18 @@ faqe benchmark all
 
 Compare `local` with `hardware` using the reported `metric`. For MaxCut a higher score is better, and for energy error a lower one is. A null hardware value means that no matching observation exists. `discovery` runs `backtracking`, `polynomial_learning`, `simon`, `amplitude_estimation` and `group_testing`.
 
-MaxCut, knapsack and discovery ship with the executable. Spin, nitrogen, random circuit sampling (RCS) and independent set download checksum-verified inputs on first use. If a server is too busy, FAQE tries again after 5, 20 and 60 seconds. The full KAIST download for independent set is about 704 MB.
+MaxCut, knapsack, backtracking, polynomial learning and group testing run offline with inputs shipped in the executable. Spin, nitrogen, random circuit sampling (RCS), independent set, Simon and amplitude estimation download checksum-verified archives on first use. If a server is too busy, FAQE tries again after 5, 20 and 60 seconds. The full KAIST download for independent set is about 704 MB.
 
 RCS computes probabilities from the original H2 gate programs. Without `--width` it runs all 60 circuits across six archives, about 14 MB in total. A full run can take minutes on Apple silicon and considerably longer on CPU alone.
 
 ## Rust library
+
+Add FAQE as a Git dependency in `Cargo.toml`:
+
+```toml
+[dependencies]
+faqe = { git = "https://github.com/Porismo/Faqe" }
+```
 
 ```rust
 use serde_json::json;

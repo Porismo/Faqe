@@ -37,3 +37,6 @@ pollster = "0.4"
 [[example]]
 name = "rcs-audit"
 path = "verification/rcs.rs"
+
+[profile.release]
+strip = "symbols"

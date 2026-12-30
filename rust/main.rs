@@ -6,9 +6,16 @@ fn execute() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
     let answer = match command.as_str() {
-        "catalog" => faqe::catalog(),
-        "mcp" => return faqe::serve(),
+        "catalog" => {
+            ensure!(args.next().is_none(), "unexpected argument");
+            faqe::catalog()
+        }
+        "mcp" => {
+            ensure!(args.next().is_none(), "unexpected argument");
+            return faqe::serve();
+        }
         "solve" | "judge" => {
+            ensure!(args.next().is_none(), "unexpected argument");
             let mut bytes = Vec::new();
             std::io::stdin().take(16 << 20).read_to_end(&mut bytes)?;
             ensure!(bytes.len() < 16 << 20, "request too large");
@@ -21,6 +28,7 @@ fn execute() -> Result<()> {
         }
         "example" => {
             let name = args.next().unwrap_or("all".to_owned());
+            ensure!(args.next().is_none(), "unexpected argument");
             if name == "all" {
                 Value::Array(
                     faqe::TASKS
@@ -61,16 +69,17 @@ fn execute() -> Result<()> {
             }
         }
         "--version" => {
+            ensure!(args.next().is_none(), "unexpected argument");
             println!("faqe {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         "--help" | "-h" => {
-            println!("faqe catalog | solve < request.json | judge < claim.json | example [task] | benchmark task [--width n] | mcp");
+            ensure!(args.next().is_none(), "unexpected argument");
+            println!("faqe catalog | solve < request.json | judge < claim.json | example [task] | benchmark task [--width n] [--backend auto|fresh] | mcp | --version");
             return Ok(());
         }
         _ => bail!("expected catalog, solve, judge, example, benchmark or mcp"),
     };
-    ensure!(args.next().is_none(), "unexpected argument");
     println!("{answer}");
     Ok(())
 }

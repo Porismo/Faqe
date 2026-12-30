@@ -104,7 +104,7 @@ fn occupied(s: u16) -> impl Iterator<Item = usize> {
 }
 fn sign(s: u16, p: usize, q: usize) -> f64 {
     let between = (1u16 << p).wrapping_sub(1) ^ (1u16 << q).wrapping_sub(1);
-    if ((s & !(1 << q)) & between).count_ones() % 2 == 0 {
+    if ((s & !(1 << q)) & between).count_ones().is_multiple_of(2) {
         1.
     } else {
         -1.

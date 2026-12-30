@@ -4,7 +4,7 @@ The five discovery tasks and what the evidence supports.
 
 [README](../README.md) · [Documentation](README.md) · [Guide](guide.md) · [Reference](reference.md)
 
-Run `faqe benchmark discovery` with the installed wheel. The first run downloads about 13 MB from the linked archives. Each file has a pinned revision, byte limit and SHA-256 in [sources.json](../src/faqe/data/sources.json). Subsequent runs reuse verified files from `FAQE_CACHE` or `~/.cache/faqe`. See [data terms](../src/faqe/data/NOTICE.md), including the noncommercial restriction for the IonQ Forte data. No library sends a hardware job.
+Run `faqe benchmark discovery`. The first run downloads about 13 MB from the linked IonQ Aria and Forte archives. Each file has a pinned revision, byte limit and SHA-256 in [sources.json](../src/faqe/data/sources.json). Subsequent runs reuse verified files from `FAQE_CACHE` or `~/.cache/faqe`. See [data terms](../src/faqe/data/NOTICE.md), including the noncommercial restriction for the IonQ Forte data. No library sends a hardware job.
 
 ## What the evidence supports
 
@@ -24,7 +24,7 @@ The local algorithms simulate ideal quantum operations using ordinary arrays. Th
 
 ## Replay protocol
 
-Use `faqe.catalog()["examples"]` for JSON inputs. `faqe.solve(request)`, the CLI and the local MCP server use the same schema. An integer mask has variable i in bit i, starting at zero. Tables have 2–4,096 entries and power-of-two length.
+Use `faqe catalog` for JSON inputs. The Rust library (`faqe::solve`), the CLI and the local MCP server use the same schema. An integer mask has variable i in bit i, starting at zero. Tables have 2–4,096 entries and power-of-two length.
 
 ### Backtracking
 
@@ -99,7 +99,7 @@ Peak figures come from separate `tracemalloc` replays. They exclude the prepared
 
 Every benchmark score held. The largest amplitude output difference was 3.34 × 10⁻¹⁵ or less. One tied backtracking decision changed the valid witness. In a separate 250-case stress test varying precision, 15 witness results changed at ties. Eleven returned a different valid assignment, three went from found to unknown and one from unknown to found. Root probability differences stayed below 1.87 × 10⁻¹⁴. Finite precision can change search outcomes even with close probability agreement.
 
-Run from the checkout with the candidate wheel installed. The paired runner loads code from a trusted copy of the baseline. It reads the same verified data cache for both versions.
+To reproduce the historical 0.2.0 → 0.2.1 Python comparison, run from a 0.2.1 checkout with its wheel installed. The paired runner loads code from a trusted copy of the 0.2.0 baseline and reads the same verified data cache for both versions.
 
 ```sh
 baseline=$(mktemp -d)

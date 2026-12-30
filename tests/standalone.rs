@@ -673,3 +673,216 @@ fn estimate_error() {
     }
     assert!(closest > 0.9999);
 }
+
+#[test]
+fn subnormal_maxcut() {
+    // K_24 exceeds exact elimination (NEAR = 22) and enters simulated annealing.
+    for w in [f64::from_bits(1), 1e-322, -1e-320] {
+        let edges: Vec<Edge> = (0..24)
+            .flat_map(|i| (0..i).map(move |j| (i, j, w)))
+            .collect();
+        let out = solve(json!({"task":"maxcut","n":24,"edges":edges,"shots":1,"seed":7})).unwrap();
+        let expected = if w > 0. { 144. * w } else { 0. };
+        assert_eq!(out["best"], expected);
+        assert!(out["proof"].is_null());
+    }
+}
+
+#[test]
+fn discovery_bundle_excludes_external_archives() {
+    let raw = include_bytes!("../rust/discovery.json.gz");
+    let data: Value = serde_json::from_reader(flate2::read::GzDecoder::new(&raw[..])).unwrap();
+    let keys: std::collections::BTreeSet<&str> = data
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        std::collections::BTreeSet::from(["cnfs", "nonlinear", "offgrid", "sudoku", "varied"])
+    );
+}
+
+fn run_bin(
+    bin: &str,
+    args: &[&str],
+    stdin: Option<&str>,
+    empty_path: bool,
+) -> std::process::Output {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(bin);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if empty_path {
+        cmd.env("PATH", "");
+    }
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().unwrap();
+    if let Some(body) = stdin {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn cli_commands_and_errors() {
+    let bin = env!("CARGO_BIN_EXE_faqe");
+    let version = run_bin(bin, &["--version"], None, false);
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap().trim(),
+        format!("faqe {}", env!("CARGO_PKG_VERSION"))
+    );
+
+    let help = run_bin(bin, &["--help"], None, false);
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    assert!(help_text.contains("--backend") && help_text.contains("--version"));
+
+    let cat = run_bin(bin, &["catalog"], None, false);
+    assert!(cat.status.success());
+    let catalog: Value = serde_json::from_slice(&cat.stdout).unwrap();
+    assert_eq!(catalog["examples"].as_object().unwrap().len(), TASKS.len());
+
+    let solved = run_bin(
+        bin,
+        &["solve"],
+        Some(&catalog["examples"]["maxcut"].to_string()),
+        false,
+    );
+    assert!(solved.status.success());
+    let solved: Value = serde_json::from_slice(&solved.stdout).unwrap();
+    assert_eq!(solved["best"], 6.0);
+
+    let judged = run_bin(
+        bin,
+        &["judge"],
+        Some(
+            &json!({
+                "request": catalog["examples"]["independent_set"],
+                "claim": {"answer": [1, 3]}
+            })
+            .to_string(),
+        ),
+        false,
+    );
+    assert!(judged.status.success());
+    let judged: Value = serde_json::from_slice(&judged.stdout).unwrap();
+    assert_eq!(judged["verdict"], "beaten");
+
+    let bench = run_bin(bin, &["benchmark", "backtracking"], None, false);
+    assert!(bench.status.success());
+    let bench: Value = serde_json::from_slice(&bench.stdout).unwrap();
+    assert_eq!(bench["task"], "backtracking");
+    assert_eq!(bench["local"], 1.0);
+
+    // Unexpected trailing arguments fail immediately (before reading stdin) with JSON on stderr.
+    for bad_args in [
+        &["solve", "examples/cut.json"][..],
+        &["judge", "claim.json"][..],
+        &["catalog", "extra"][..],
+        &["example", "maxcut", "extra"][..],
+        &["--version", "extra"][..],
+        &["--help", "extra"][..],
+        &["mcp", "extra"][..],
+    ] {
+        let out = run_bin(bin, bad_args, None, false);
+        assert_eq!(out.status.code(), Some(2), "{bad_args:?}");
+        let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(err["error"], "unexpected argument", "{bad_args:?}");
+    }
+
+    // Even with an open pipe on stdin, `faqe solve file.json` must reject the arg immediately.
+    let mut child = std::process::Command::new(bin)
+        .args(["solve", "examples/cut.json"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _keep_stdin_open = child.stdin.take();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(2));
+}
+
+#[test]
+fn mcp_stdio_and_launcher() {
+    let edges: Vec<Edge> = (0..24)
+        .flat_map(|i| (0..i).map(move |j| (i, j, f64::from_bits(1))))
+        .collect();
+    let session = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":3,"method":"ping"}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"example","arguments":{"task":"maxcut"}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"solve","arguments":{"request":{"task":"maxcut","n":24,"edges":edges,"shots":1}}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"judge","arguments":{"request":{"task":"independent_set","n":5,"edges":[[0,1],[1,2],[2,3],[3,4]]},"claim":{"answer":[1,3]}}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"benchmark","arguments":{"task":"backtracking"}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"unknown_tool","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"unknown/method"}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n{not json\n";
+
+    // Exercise both `faqe mcp` and the thin `faqe-mcp` launcher (with empty PATH).
+    for (bin, args, empty_path) in [
+        (env!("CARGO_BIN_EXE_faqe"), &["mcp"][..], false),
+        (env!("CARGO_BIN_EXE_faqe-mcp"), &[][..], true),
+    ] {
+        let out = run_bin(bin, args, Some(&session), empty_path);
+        assert!(
+            out.status.success(),
+            "{bin}: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let replies: Vec<Value> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // 10 requests + 1 parse error; notifications/initialized gets no reply.
+        assert_eq!(replies.len(), 11);
+        assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
+        // Unknown future version must fall back to the allowlisted default.
+        assert_eq!(replies[1]["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(replies[2]["id"], 3);
+        let tools = replies[3]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 5);
+        assert_eq!(replies[4]["result"]["isError"], false);
+        assert_eq!(replies[4]["result"]["structuredContent"]["best"], 6.0);
+        assert_eq!(replies[5]["result"]["isError"], false);
+        assert_eq!(
+            replies[5]["result"]["structuredContent"]["best"],
+            144. * f64::from_bits(1)
+        );
+        assert_eq!(
+            replies[6]["result"]["structuredContent"]["verdict"],
+            "beaten"
+        );
+        assert_eq!(replies[7]["result"]["structuredContent"]["local"], 1.0);
+        assert_eq!(replies[8]["result"]["isError"], true);
+        assert_eq!(replies[9]["error"]["code"], -32601);
+        assert_eq!(replies[10]["error"]["code"], -32700);
+    }
+
+    // `faqe-mcp` propagates trailing-argument errors identically to `faqe mcp`.
+    let bad = run_bin(env!("CARGO_BIN_EXE_faqe-mcp"), &["extra"], None, true);
+    assert_eq!(bad.status.code(), Some(2));
+    let err: Value = serde_json::from_slice(&bad.stderr).unwrap();
+    assert_eq!(err["error"], "unexpected argument");
+}

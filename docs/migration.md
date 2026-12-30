@@ -1,10 +1,10 @@
 # FAQE migration
 
-Replaying the 0.2.3 comparison.
+Historical record of the 0.2.3 → 0.2.4 kernel migration. Since 0.3.0, FAQE ships as a standalone Rust crate and CLI with no Python binding; see the [standalone audit](standalone.md) for current release checks.
 
 [README](../README.md) · [Documentation](README.md) · [Guide](guide.md) · [Reference](reference.md)
 
-The nine tasks below call the same Rust sources exercised by their standalone oracles and Kani harnesses. The [binding](../rust/lib.rs) uses PyO3 and forbids unsafe code in FAQE. Python owns the request validation, benchmark protocol and orchestration. The two existing MaxCut and lattice executables remain separate. The [exact-answer experiments](../verification/answers/README.md) remain separate from the installed solvers.
+In 0.2.4, the nine tasks below called the same Rust sources exercised by their standalone oracles and Kani harnesses through a PyO3 binding that forbade unsafe code in FAQE, while Python owned request validation, the benchmark protocol and orchestration. The two existing MaxCut and lattice executables remained separate, as did the [exact-answer experiments](../verification/answers/README.md).
 
 | Task | Migrated work | Independent comparison |
 |---|---|---|
@@ -20,7 +20,7 @@ The nine tasks below call the same Rust sources exercised by their standalone or
 
 ## Run the comparison
 
-Install the current wheel with the agent and test extras. From the repository root, extract the trusted reference revision to a separate directory. Keep BLAS single-threaded as in CI.
+Install the 0.2.4 wheel with the agent and test extras. From a 0.2.4 checkout, extract the trusted 0.2.3 reference revision to a separate directory. Keep BLAS single-threaded as in CI.
 
 ```sh
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1

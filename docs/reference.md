@@ -39,7 +39,7 @@ Every request has a `task`. The table follows [catalog.json](../rust/catalog.jso
 | | `seed` | integer from `0` to 2⁶⁴ − 1 | default `0` |
 | `knapsack` | `values` | list of `1` to `512` integers | required |
 | | `weights` | list of `1` to `512` lists | required |
-| | `capacity` | list integers | required |
+| | `capacity` | list of `1` to `512` positive integers | required |
 | | `shots` | integer from `1` to `4096` | default `1000` |
 | | `seed` | integer from `0` to 2⁶⁴ − 1 | default `0` |
 | `spin` | `n` | integer from `2` to `256` | default `32` |
@@ -98,8 +98,8 @@ The result holds FAQE's own `best`, `answer` and `proof` and adds three fields.
 | `catalog()` | `faqe catalog` |
 | `solve(request)` | `faqe solve` |
 | `judge(request, claim)` | `faqe judge` |
-| `example(task)` | `faqe example` |
-| `benchmark(task, width=None, backend="auto")` | `faqe benchmark` |
+| `example(task)` | `faqe example TASK` (one task) |
+| `benchmark(task, width=None, backend="auto")` | `faqe benchmark TASK` (one task or `discovery`) |
 
 ## Data
 

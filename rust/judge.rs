@@ -87,7 +87,11 @@ pub fn judge(case: Value) -> Result<Value> {
 
     let found = claim.answer.map(|x| worth(&rules, &x)).transpose();
     let value = found.and_then(|found| match (found, &claim.value) {
-        (Some(x), Some(y)) if (behind(&x) - behind(y)).abs() > slack => {
+        (Some(x), Some(y))
+            if x.as_f64()
+                .zip(y.as_f64())
+                .is_some_and(|(a, b)| (a - b).abs() > slack) =>
+        {
             Err(format!("the answer is worth {x}, not {y}"))
         }
         (found, stated) => Ok(stated.clone().or(found)),
