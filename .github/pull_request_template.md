@@ -1,6 +1,8 @@
 ## Algorithm changes
 
-For a new or revised solver, link the completed [algorithm template](https://github.com/Porismo/Faqe/blob/main/docs/adding-algorithms.md) and its evidence. Omit this section for unrelated changes.
+For a new or revised solver, link the completed [algorithm template](https://github.com/Porismo/Faqe/blob/main/docs/adding-algorithms.md), verify compliance with the [Performance Doctrine](https://github.com/Porismo/Faqe/blob/main/docs/performance-doctrine.md), and attach its evidence. Omit this section for unrelated changes.
+
+- [ ] Compliant with all ten laws and red lines of the [Performance Doctrine](https://github.com/Porismo/Faqe/blob/main/docs/performance-doctrine.md)
 
 - [ ] Mathematical specification with preconditions, postconditions, invariants and termination bounds
 - [ ] Portable safe Rust kernel with fixed storage and no allocation

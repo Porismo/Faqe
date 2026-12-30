@@ -7,7 +7,7 @@
 //!   SCC tractable fast paths
 //! - Weight-stratified OLL MaxSAT with exact synchronized RUP + comparator-cascade proofs.
 //!
-//! See docs/algorithms/sat.md and docs/performance-rubric.md.
+//! See docs/algorithms/sat.md and docs/performance-doctrine.md.
 use crate::kernels::sat::{
     inspect_clause, lit_value, pack_lit, packed_lit_value, unpack_lit, ClauseStatus,
 };

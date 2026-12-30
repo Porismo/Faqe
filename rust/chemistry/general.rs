@@ -7,7 +7,7 @@
 //! - Warm-start Olsen (1990) orthogonalized Davidson eigensolver with preallocated scratch
 //! - Zero-allocation streaming FCIDUMP parser and division-free Gosper enumeration.
 //!
-//! See docs/algorithms/chemistry.md and docs/performance-rubric.md.
+//! See docs/algorithms/chemistry.md and docs/performance-doctrine.md.
 use crate::kernels::chemistry::{double_phase, excitation_degree, next_combination, single_phase};
 use anyhow::{bail, ensure, Context, Result};
 use nalgebra::DMatrix;

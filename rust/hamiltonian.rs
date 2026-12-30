@@ -7,7 +7,7 @@
 //!   preallocated zero-alloc `apply_eff`, fused 4x4 local bond operator, and Householder QR
 //!   canonicalization; plus merged-half-step cached-expm Strang TEBD.
 //!
-//! See docs/algorithms/hamiltonian.md and docs/performance-rubric.md.
+//! See docs/algorithms/hamiltonian.md and docs/performance-doctrine.md.
 use crate::circuit_engine::{parse_pauli, Mps, PauliBits, PauliTerm, Site};
 use crate::kernels::hamiltonian::{fwht_inplace, pauli_action};
 use crate::random::Pcg;

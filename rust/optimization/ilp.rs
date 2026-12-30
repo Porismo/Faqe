@@ -3,7 +3,7 @@
 //! two-pass ratio test), Farkas infeasibility certificates, Bradley-Hammer-Wolsey (1974)
 //! threshold-polytope coefficient tightening, Crowder-Johnson-Padberg (1983) reduced-cost
 //! fixing, and zero-allocation incremental sparse `i128` branch-and-bound.
-//! See docs/algorithms/ilp.md and docs/performance-rubric.md.
+//! See docs/algorithms/ilp.md and docs/performance-doctrine.md.
 use crate::kernels::ilp::{branch_bound, dual_gain, reduced_cost_fix, row_limits, tighten_coeff};
 use crate::random::Pcg;
 use anyhow::{bail, ensure, Result};

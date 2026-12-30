@@ -2,7 +2,7 @@
 //! decomposition, Hammer-Hansen-Simeone (1984) & Picard-Queyranne (1980) QPBO roof-duality
 //! max-flow and strong persistency, exact treewidth elimination, flat-CSR incremental
 //! simulated annealing with component merging, and certified dual bounds.
-//! See docs/algorithms/qubo.md and docs/performance-rubric.md.
+//! See docs/algorithms/qubo.md and docs/performance-doctrine.md.
 use super::{exact, Edge};
 use crate::kernels::qubo::{flip, hyperedge_ceiling, linear_persist, merge, Link};
 use crate::lattice::engine::Rng;

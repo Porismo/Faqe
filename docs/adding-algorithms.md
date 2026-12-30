@@ -4,7 +4,7 @@ The standard every solver meets, and the files a new one brings.
 
 [README](../README.md) · [Documentation](README.md) · [Guide](guide.md) · [Reference](reference.md)
 
-This is the engineering standard for every new FAQE algorithm. Ship all three deliverables under the same name as the public task. Keep the existing benchmark protocol as an independent release requirement. See [the performance rubric](performance-rubric.md), [the original methods](methods.md) and [the discovery audit](discovery.md#optimization-audit).
+This is the engineering standard for every new FAQE algorithm. Ship all three deliverables under the same name as the public task. Keep the existing benchmark protocol as an independent release requirement. See [the performance doctrine](performance-doctrine.md), [the original methods](methods.md) and [the discovery audit](discovery.md#optimization-audit).
 
 ## Required deliverables
 

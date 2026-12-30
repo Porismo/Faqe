@@ -11,7 +11,7 @@
 //! - Tier 4 (1D MPS <= 128q): Qubit-to-site permutation tracking (halving SWAP SVDs),
 //!   direct `theta` assembly, and single-norm observable evaluation.
 //!
-//! See docs/algorithms/circuit.md and docs/performance-rubric.md.
+//! See docs/algorithms/circuit.md and docs/performance-doctrine.md.
 use crate::kernels::circuit::{
     conjugate_cx, conjugate_cz, conjugate_h, conjugate_s, conjugate_sdg, pauli_mul_phase,
     pauli_mul_phase_word, symplectic_anticommute, transpose_64x64, word_cx, word_cz, word_h,
