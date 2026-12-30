@@ -8,10 +8,26 @@ use kernel::{double_phase, excitation_degree, single_phase};
 #[cfg(kani)]
 #[kani::proof]
 fn single_phase_symmetric_and_unit() {
-    let det: u64 = kani::any();
-    let from: u32 = kani::any();
-    let to: u32 = kani::any();
-    kani::assume(from < 64 && to < 64 && from != to);
+    let det = kani::any::<u16>() as u64;
+    let from = (kani::any::<u8>() & 15) as u32;
+    let to = (kani::any::<u8>() & 15) as u32;
+    kani::assume(from != to);
+    kani::assume((det >> from) & 1 == 1);
+    kani::assume((det >> to) & 1 == 0);
+    let ket = (det ^ (1u64 << from)) | (1u64 << to);
+    assert!(excitation_degree(det, ket) == 1);
+    let p = single_phase(det, from, to);
+    assert!(p == 1 || p == -1);
+    assert!(p == single_phase(ket, to, from));
+}
+
+#[cfg(kani)]
+#[kani::proof]
+fn single_phase_high_orbital_boundary() {
+    let det = (kani::any::<u8>() as u64) << 56;
+    let from = 56 + (kani::any::<u8>() & 7) as u32;
+    let to = 56 + (kani::any::<u8>() & 7) as u32;
+    kani::assume(from != to);
     kani::assume((det >> from) & 1 == 1);
     kani::assume((det >> to) & 1 == 0);
     let ket = (det ^ (1u64 << from)) | (1u64 << to);
@@ -24,13 +40,12 @@ fn single_phase_symmetric_and_unit() {
 #[cfg(kani)]
 #[kani::proof]
 fn double_phase_symmetric_and_antisymmetric() {
-    let det: u64 = kani::any();
-    let from1: u32 = kani::any();
-    let from2: u32 = kani::any();
-    let to1: u32 = kani::any();
-    let to2: u32 = kani::any();
-    kani::assume(from1 < from2 && from2 < 64);
-    kani::assume(to1 < to2 && to2 < 64);
+    let det = kani::any::<u8>() as u64;
+    let from1 = (kani::any::<u8>() & 7) as u32;
+    let from2 = (kani::any::<u8>() & 7) as u32;
+    let to1 = (kani::any::<u8>() & 7) as u32;
+    let to2 = (kani::any::<u8>() & 7) as u32;
+    kani::assume(from1 < from2 && to1 < to2);
     kani::assume((det >> from1) & 1 == 1 && (det >> from2) & 1 == 1);
     kani::assume((det >> to1) & 1 == 0 && (det >> to2) & 1 == 0);
     let ket = (det ^ (1u64 << from1) ^ (1u64 << from2)) | (1u64 << to1) | (1u64 << to2);

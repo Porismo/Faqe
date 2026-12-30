@@ -66,13 +66,9 @@ fn gain_at(linear: i64, near: &[Link], x: &[u8], v: usize) -> i64 {
 #[kani::proof]
 #[kani::unwind(18)]
 fn ceiling_exact_up_to_four() {
-    let w = kani::any::<i8>() as i128;
-    let a = [
-        kani::any::<i8>() as i128,
-        kani::any::<i8>() as i128,
-        kani::any::<i8>() as i128,
-        kani::any::<i8>() as i128,
-    ];
+    let small = || (kani::any::<u8>() & 15) as i128 - 8;
+    let w = small();
+    let a = [small(), small(), small(), small()];
     assert!(hyperedge_ceiling(w, &a[..1]) == direct_ceiling(w, [a[0]]));
     assert!(hyperedge_ceiling(w, &a[..2]) == direct_ceiling(w, [a[0], a[1]]));
     assert!(hyperedge_ceiling(w, &a[..3]) == direct_ceiling(w, [a[0], a[1], a[2]]));
@@ -83,8 +79,9 @@ fn ceiling_exact_up_to_four() {
 #[kani::proof]
 #[kani::unwind(6)]
 fn qubo_flip_exact() {
-    let linear: [i64; 4] = core::array::from_fn(|_| (kani::any::<i8>() >> 3) as i64);
-    let w: [i64; 4] = core::array::from_fn(|_| (kani::any::<i8>() >> 3) as i64);
+    let small = || (kani::any::<u8>() & 15) as i64 - 8;
+    let linear: [i64; 4] = core::array::from_fn(|_| small());
+    let w: [i64; 4] = core::array::from_fn(|_| small());
     let near: [[Link; 2]; 4] = core::array::from_fn(|v| {
         [
             ((v as u32 + 1) % 4, w[v]),

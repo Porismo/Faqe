@@ -26,6 +26,6 @@ The kernel allocates no heap storage. One-body integrals take `8 * norb^2` bytes
 
 ## Evidence
 
-The [contract harness](../../verification/contracts/chemistry.rs) proves with Kani over all 2⁶⁴ `u64` determinants and all valid orbital indices `0..64` that `single_phase` and `double_phase` produce `±1`, are symmetric under bra-ket swap, preserve excitation rank, and change sign under orbital swaps. Its `oracle` test verifies both functions against an explicit Jordan-Wigner creation/annihilation simulator across 5,000 random 64-orbital determinants.
+The [contract harness](../../verification/contracts/chemistry.rs) proves with Kani that `single_phase` (over 16-orbital bitmasks and the top 8-orbital boundary `56..64`) and `double_phase` (over 8-orbital bitmasks) produce `±1`, are symmetric under bra-ket swap, preserve excitation rank, and change sign under orbital swaps. Its `oracle` test verifies both functions against an explicit Jordan-Wigner creation/annihilation simulator across 5,000 random 64-orbital determinants.
 
 Unit tests in [general.rs](../../rust/chemistry/general.rs) confirm exact agreement to 10⁻¹² Hartree against analytical H₂/STO-3G FCI and verify Rayleigh-Ritz variational ordering and PT2 improvement on 4-orbital correlated models.

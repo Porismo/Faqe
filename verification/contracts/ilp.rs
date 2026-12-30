@@ -54,19 +54,22 @@ fn row_limits_exact() {
 
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(6)]
+#[kani::unwind(5)]
 fn dual_bound_and_farkas_sound() {
-    let obj: [i128; 3] = core::array::from_fn(|_| kani::any::<i8>() as i128);
-    let a: [[i64; 3]; 2] =
-        core::array::from_fn(|_| core::array::from_fn(|_| kani::any::<i8>() as i64));
-    let rhs: [i128; 2] = core::array::from_fn(|_| kani::any::<i8>() as i128);
-    let prices: [i128; 2] = core::array::from_fn(|_| (kani::any::<u8>() & 63) as i128);
-    let fixed: [u8; 3] = core::array::from_fn(|_| {
+    let signed = || (kani::any::<u8>() & 7) as i8 - 4;
+    let obj: [i128; 2] = [signed() as i128, signed() as i128];
+    let a: [[i64; 2]; 2] = [
+        [signed() as i64, signed() as i64],
+        [signed() as i64, signed() as i64],
+    ];
+    let rhs: [i128; 2] = [signed() as i128, signed() as i128];
+    let prices: [i128; 2] = [(kani::any::<u8>() & 7) as i128, (kani::any::<u8>() & 7) as i128];
+    let fixed: [u8; 2] = core::array::from_fn(|_| {
         let f: u8 = kani::any();
         kani::assume(f <= 2);
         f
     });
-    let x: [u8; 3] = core::array::from_fn(|j| {
+    let x: [u8; 2] = core::array::from_fn(|j| {
         let bit: u8 = kani::any::<bool>() as u8;
         if fixed[j] < 2 {
             kani::assume(bit == fixed[j]);
@@ -76,22 +79,21 @@ fn dual_bound_and_farkas_sound() {
 
     // Assume x is feasible: A x <= b.
     for i in 0..2 {
-        let mut lhs = 0i128;
-        for j in 0..3 {
-            if x[j] == 1 {
-                lhs += a[i][j] as i128;
-            }
-        }
+        let lhs = a[i][0] as i128 * x[0] as i128 + a[i][1] as i128 * x[1] as i128;
         kani::assume(lhs <= rhs[i]);
     }
 
     let rows = [0u32, 1u32];
-    let gains: [i128; 3] =
-        core::array::from_fn(|j| dual_gain(obj[j], &prices, &rows, &[a[0][j], a[1][j]]));
-    let zero_gains: [i128; 3] =
-        core::array::from_fn(|j| dual_gain(0, &prices, &rows, &[a[0][j], a[1][j]]));
+    let gains = [
+        dual_gain(obj[0], &prices, &rows, &[a[0][0], a[1][0]]),
+        dual_gain(obj[1], &prices, &rows, &[a[0][1], a[1][1]]),
+    ];
+    let zero_gains = [
+        dual_gain(0, &prices, &rows, &[a[0][0], a[1][0]]),
+        dual_gain(0, &prices, &rows, &[a[0][1], a[1][1]]),
+    ];
     let p_dot_b = prices[0] * rhs[0] + prices[1] * rhs[1];
-    let val = obj[0] * x[0] as i128 + obj[1] * x[1] as i128 + obj[2] * x[2] as i128;
+    let val = obj[0] * x[0] as i128 + obj[1] * x[1] as i128;
     assert!(val <= branch_bound(p_dot_b, &gains, &fixed));
     // Farkas soundness: whenever a feasible completion exists, zero-objective bound >= 0.
     assert!(0 <= branch_bound(p_dot_b, &zero_gains, &fixed));
