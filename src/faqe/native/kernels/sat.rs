@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Allocation-free SAT clause evaluation and unit-propagation classification.
-//! See docs/algorithms/sat.md.
+//! Allocation-free SAT literal packing, branchless evaluation, and unit-propagation
+//! classification. See docs/algorithms/sat.md.
 
 /// Outcome of evaluating a clause under a partial assignment (`0` = unassigned,
 /// `1` = false, `2` = true).
@@ -17,18 +17,41 @@ pub enum ClauseStatus {
     Unresolved,
 }
 
+/// Encode a 1-indexed DIMACS signed literal (`+v` or `-v`, `v >= 1`) into a compact
+/// `u32` literal `2*(v-1) + sign` (`0` = positive, `1` = negative). Negation is `lit ^ 1`.
+#[inline]
+pub fn pack_lit(dimacs: i32) -> u32 {
+    let var = dimacs.unsigned_abs() - 1;
+    (var << 1) | u32::from(dimacs < 0)
+}
+
+/// Decode a compact `u32` literal back to a 1-indexed DIMACS signed literal.
+#[inline]
+pub fn unpack_lit(packed: u32) -> i32 {
+    let var = ((packed >> 1) + 1) as i32;
+    if (packed & 1) == 0 {
+        var
+    } else {
+        -var
+    }
+}
+
+/// Branchless truth value of a compact `u32` literal under `assign`
+/// (`0` = unassigned, `1` = false, `2` = true).
+#[inline]
+pub fn packed_lit_value(packed: u32, assign: &[u8]) -> u8 {
+    let a = assign[(packed >> 1) as usize];
+    if a == 0 {
+        0
+    } else {
+        a ^ (((packed & 1) as u8) * 3)
+    }
+}
+
 /// Truth value of a DIMACS signed literal (`+v` or `-v`, `1 <= v <= assign.len()`)
 /// under `assign` (`0` = unassigned, `1` = false, `2` = true).
 pub fn lit_value(lit: i32, assign: &[u8]) -> u8 {
-    let var = (lit.unsigned_abs() as usize) - 1;
-    let val = assign[var];
-    if val == 0 {
-        0
-    } else if (lit > 0 && val == 2) || (lit < 0 && val == 1) {
-        2
-    } else {
-        1
-    }
+    packed_lit_value(pack_lit(lit), assign)
 }
 
 /// Classify a clause under a partial assignment.

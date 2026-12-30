@@ -1,10 +1,21 @@
 //! Universal OpenQASM 2.0 and Pauli-observable circuit simulator with automatic 4-tier
-//! routing: CHP Clifford stabilizer tableau (<= 512 qubits), exact statevector (<= 20 qubits),
-//! Sparse Pauli Propagation with certified L1 error bound (<= 512 qubits), and 1D MPS
-//! via nalgebra SVD (<= 128 qubits). See docs/algorithms/circuit.md.
+//! routing elevated across every tier:
+//! - Tier 1 (Stabilizer <= 512q): Shooman (1960) / Batcher (1974) 64-way vertical
+//!   bit-sliced Clifford tableau, Eklundh (1972) SWAR transpose, 64-way phase popcount,
+//!   and one-time canonical F_2 affine-subspace sampling (`O(n^2/64)` per shot, zero cloning).
+//! - Tier 2 (Statevector <= 20q): Peephole gate fusion (`CX; Rz; CX -> Rzz`, 1q fusion),
+//!   branchless strided 2q loops, specialized sparse/diagonal kernels, batched Born probs.
+//! - Tier 3 (Sparse Pauli Propagation <= 512q): Backward causal light-cone support mask,
+//!   zero-hash in-place flat-Vec Clifford updates, active-word FxHash, hoisted `sin_cos`,
+//!   and `O(T)` `select_nth_unstable_by` truncation.
+//! - Tier 4 (1D MPS <= 128q): Qubit-to-site permutation tracking (halving SWAP SVDs),
+//!   direct `theta` assembly, and single-norm observable evaluation.
+//!
+//! See docs/algorithms/circuit.md and docs/performance-rubric.md.
 use crate::kernels::circuit::{
     conjugate_cx, conjugate_cz, conjugate_h, conjugate_s, conjugate_sdg, pauli_mul_phase,
-    symplectic_anticommute,
+    pauli_mul_phase_word, symplectic_anticommute, transpose_64x64, word_cx, word_cz, word_h,
+    word_s, word_sdg,
 };
 use crate::random::Pcg;
 use anyhow::{bail, ensure, Context, Result};
@@ -12,7 +23,8 @@ use nalgebra::{Complex, DMatrix};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
+use std::hash::{BuildHasherDefault, Hasher};
 
 const MAX_QUBITS: usize = 512;
 const MAX_STATEVECTOR_QUBITS: usize = 20;
@@ -22,6 +34,29 @@ const MAX_OBSERVABLE_TERMS: usize = 100_000;
 const WORDS: usize = 8; // 8 * 64 = 512 qubits
 
 type C64 = Complex<f64>;
+
+/// Fast deterministic FxHash for compact active-word Pauli keys.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +126,7 @@ impl PauliBits {
         }
     }
 
+    #[inline]
     pub(crate) fn anticommutes(&self, other: &Self, words: usize) -> bool {
         let mut odd = false;
         for w in 0..words {
@@ -99,8 +135,27 @@ impl PauliBits {
         odd
     }
 
+    #[inline]
     pub(crate) fn is_diagonal(&self, words: usize) -> bool {
         self.x[..words].iter().all(|&w| w == 0)
+    }
+}
+
+/// Compact active-word key for `FxHashMap` in Sparse Pauli Propagation (hashes only active
+/// 64-bit words for `n <= 64` or `n <= 128` instead of all 128 bytes).
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct CompactPauli<const W: usize> {
+    x: [u64; W],
+    z: [u64; W],
+}
+
+impl<const W: usize> std::hash::Hash for CompactPauli<W> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for i in 0..W {
+            state.write_u64(self.x[i]);
+            state.write_u64(self.z[i]);
+        }
     }
 }
 
@@ -111,14 +166,16 @@ pub(crate) fn parse_pauli(n: usize, s: &str) -> Result<PauliBits> {
         return Ok(PauliBits::IDENTITY);
     }
     let mut bits = PauliBits::IDENTITY;
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.len() == 1
-        && tokens[0].len() == n
-        && tokens[0]
+    let mut it = trimmed.split_whitespace();
+    let first = it.next().unwrap();
+    let second = it.next();
+    if second.is_none()
+        && first.len() == n
+        && first
             .bytes()
             .all(|b| matches!(b, b'I' | b'X' | b'Y' | b'Z' | b'i' | b'x' | b'y' | b'z'))
     {
-        for (q, ch) in tokens[0].bytes().enumerate() {
+        for (q, ch) in first.bytes().enumerate() {
             match ch.to_ascii_uppercase() {
                 b'I' => {}
                 b'X' => bits.set(q, true, false),
@@ -129,7 +186,7 @@ pub(crate) fn parse_pauli(n: usize, s: &str) -> Result<PauliBits> {
         }
         return Ok(bits);
     }
-    for tok in tokens {
+    for tok in std::iter::once(first).chain(second).chain(it) {
         let bytes = tok.as_bytes();
         ensure!(!bytes.is_empty(), "empty Pauli token");
         let op = bytes[0].to_ascii_uppercase();
@@ -155,7 +212,7 @@ pub(crate) fn parse_pauli(n: usize, s: &str) -> Result<PauliBits> {
     Ok(bits)
 }
 
-/// Recursive-descent arithmetic expression parser for OpenQASM 2.0 angles (supports `pi`, `+-*/`, parens).
+/// Recursive-descent arithmetic expression parser for OpenQASM 2.0 angles.
 struct ExprParser<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -289,7 +346,7 @@ impl<'a> ExprParser<'a> {
     }
 }
 
-/// If `theta` is an integer multiple of `pi/2` (within `1e-11`), return `k mod 4` in `0..4`.
+#[inline]
 fn quarter_turn(theta: f64) -> Option<u8> {
     let q = theta / FRAC_PI_2;
     let r = q.round();
@@ -365,21 +422,29 @@ fn push_ry(ops: &mut Vec<Op>, q: usize, theta: f64, is_clifford: &mut bool) {
     }
 }
 
-/// Strip `//` line comments and parse OpenQASM 2.0 into a flat `Circuit`.
+/// Streaming zero-copy OpenQASM 2.0 parser (zero per-gate Vec allocations; skips comments
+/// without cloning the input string unless `//` comments are present).
 pub(crate) fn parse_qasm(qasm: &str) -> Result<Circuit> {
     ensure!(qasm.len() <= (16 << 20), "QASM program too large");
-    let stripped: String = qasm
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let cleaned_owned: String;
+    let src: &str = if qasm.contains("//") {
+        let mut buf = String::with_capacity(qasm.len());
+        for line in qasm.lines() {
+            buf.push_str(line.split("//").next().unwrap_or(""));
+            buf.push('\n');
+        }
+        cleaned_owned = buf;
+        &cleaned_owned
+    } else {
+        qasm
+    };
 
-    let mut qregs: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut qregs: HashMap<&str, (usize, usize)> = HashMap::new();
     let mut n_qubits = 0usize;
-    let mut ops: Vec<Op> = Vec::new();
+    let mut ops: Vec<Op> = Vec::with_capacity((src.len() / 16).min(MAX_GATES));
     let mut is_clifford = true;
 
-    let resolve_qubit = |tok: &str, qregs: &HashMap<String, (usize, usize)>| -> Result<usize> {
+    let resolve_qubit = |tok: &str, qregs: &HashMap<&str, (usize, usize)>| -> Result<usize> {
         let tok = tok.trim();
         let (name, rest) = tok
             .split_once('[')
@@ -398,7 +463,7 @@ pub(crate) fn parse_qasm(qasm: &str) -> Result<Circuit> {
         Ok(base + idx)
     };
 
-    for raw_stmt in stripped.split(';') {
+    for raw_stmt in src.split(';') {
         let stmt = raw_stmt.trim();
         if stmt.is_empty()
             || stmt.starts_with("OPENQASM")
@@ -418,12 +483,9 @@ pub(crate) fn parse_qasm(qasm: &str) -> Result<Circuit> {
                 sz >= 1 && n_qubits + sz <= MAX_QUBITS,
                 "qubit count out of range (1..=512)"
             );
-            ensure!(
-                !qregs.contains_key(name.trim()),
-                "duplicate qreg '{}'",
-                name.trim()
-            );
-            qregs.insert(name.trim().to_owned(), (n_qubits, sz));
+            let reg_name = name.trim();
+            ensure!(!qregs.contains_key(reg_name), "duplicate qreg '{reg_name}'");
+            qregs.insert(reg_name, (n_qubits, sz));
             n_qubits += sz;
             continue;
         }
@@ -431,7 +493,6 @@ pub(crate) fn parse_qasm(qasm: &str) -> Result<Circuit> {
             bail!("unsupported OpenQASM statement: '{stmt}'");
         }
 
-        // Parse gate invocation: `name[(params)] arg0, arg1, ...`
         let (head, arg_str) = if let Some(lp) = stmt.find('(') {
             let rp = stmt[lp..]
                 .find(')')
@@ -445,105 +506,104 @@ pub(crate) fn parse_qasm(qasm: &str) -> Result<Circuit> {
             (&stmt[..sp], stmt[sp..].trim())
         };
 
-        let (gate_name, params): (&str, Vec<f64>) = if let Some(lp) = head.find('(') {
-            let name = head[..lp].trim();
-            let inner = &head[lp + 1..head.len() - 1];
-            let ps: Vec<f64> = if inner.trim().is_empty() {
-                vec![]
-            } else {
-                inner
-                    .split(',')
-                    .map(ExprParser::parse)
-                    .collect::<Result<Vec<_>>>()?
-            };
-            (name, ps)
+        let mut params = [0.0f64; 3];
+        let mut n_params = 0usize;
+        let gate_name = if let Some(lp) = head.find('(') {
+            let inner = head[lp + 1..head.len() - 1].trim();
+            if !inner.is_empty() {
+                for p_tok in inner.split(',') {
+                    ensure!(n_params < 3, "too many gate parameters");
+                    params[n_params] = ExprParser::parse(p_tok)?;
+                    n_params += 1;
+                }
+            }
+            head[..lp].trim()
         } else {
-            (head.trim(), vec![])
+            head.trim()
         };
 
-        let qubits: Vec<usize> = arg_str
-            .split(',')
-            .map(|tok| resolve_qubit(tok, &qregs))
-            .collect::<Result<Vec<_>>>()?;
+        let mut qubits = [0usize; 3];
+        let mut n_q = 0usize;
+        for tok in arg_str.split(',') {
+            ensure!(n_q < 3, "too many gate qubits");
+            qubits[n_q] = resolve_qubit(tok, &qregs)?;
+            n_q += 1;
+        }
 
         ensure!(ops.len() < MAX_GATES, "too many gates (limit {MAX_GATES})");
-        match gate_name.to_ascii_lowercase().as_str() {
-            "id" => {
-                ensure!(qubits.len() == 1 && params.is_empty(), "id takes 1 qubit");
-            }
+        let mut low_buf = [0u8; 16];
+        let gbytes = gate_name.as_bytes();
+        ensure!(gbytes.len() <= 16, "unsupported gate '{gate_name}'");
+        for (dst, &b) in low_buf.iter_mut().zip(gbytes) {
+            *dst = b.to_ascii_lowercase();
+        }
+        let g_low = std::str::from_utf8(&low_buf[..gbytes.len()])?;
+        match g_low {
+            "id" => ensure!(n_q == 1 && n_params == 0, "id takes 1 qubit"),
             "h" => {
-                ensure!(qubits.len() == 1 && params.is_empty(), "h takes 1 qubit");
+                ensure!(n_q == 1 && n_params == 0, "h takes 1 qubit");
                 ops.push(Op::H(qubits[0]));
             }
             "x" => {
-                ensure!(qubits.len() == 1 && params.is_empty(), "x takes 1 qubit");
+                ensure!(n_q == 1 && n_params == 0, "x takes 1 qubit");
                 ops.push(Op::X(qubits[0]));
             }
             "y" => {
-                ensure!(qubits.len() == 1 && params.is_empty(), "y takes 1 qubit");
+                ensure!(n_q == 1 && n_params == 0, "y takes 1 qubit");
                 ops.push(Op::Y(qubits[0]));
             }
             "z" => {
-                ensure!(qubits.len() == 1 && params.is_empty(), "z takes 1 qubit");
+                ensure!(n_q == 1 && n_params == 0, "z takes 1 qubit");
                 ops.push(Op::Z(qubits[0]));
             }
             "s" => {
-                ensure!(qubits.len() == 1 && params.is_empty(), "s takes 1 qubit");
+                ensure!(n_q == 1 && n_params == 0, "s takes 1 qubit");
                 ops.push(Op::S(qubits[0]));
             }
             "sdg" => {
-                ensure!(qubits.len() == 1 && params.is_empty(), "sdg takes 1 qubit");
+                ensure!(n_q == 1 && n_params == 0, "sdg takes 1 qubit");
                 ops.push(Op::Sdg(qubits[0]));
             }
             "t" => {
-                ensure!(qubits.len() == 1 && params.is_empty(), "t takes 1 qubit");
+                ensure!(n_q == 1 && n_params == 0, "t takes 1 qubit");
                 push_rz(&mut ops, qubits[0], FRAC_PI_4, &mut is_clifford);
             }
             "tdg" => {
-                ensure!(qubits.len() == 1 && params.is_empty(), "tdg takes 1 qubit");
+                ensure!(n_q == 1 && n_params == 0, "tdg takes 1 qubit");
                 push_rz(&mut ops, qubits[0], -FRAC_PI_4, &mut is_clifford);
             }
             "sx" => {
-                ensure!(qubits.len() == 1 && params.is_empty(), "sx takes 1 qubit");
+                ensure!(n_q == 1 && n_params == 0, "sx takes 1 qubit");
                 push_rx(&mut ops, qubits[0], FRAC_PI_2, &mut is_clifford);
             }
             "sxdg" => {
-                ensure!(qubits.len() == 1 && params.is_empty(), "sxdg takes 1 qubit");
+                ensure!(n_q == 1 && n_params == 0, "sxdg takes 1 qubit");
                 push_rx(&mut ops, qubits[0], -FRAC_PI_2, &mut is_clifford);
             }
             "rx" => {
-                ensure!(
-                    qubits.len() == 1 && params.len() == 1,
-                    "rx(theta) takes 1 qubit"
-                );
+                ensure!(n_q == 1 && n_params == 1, "rx(theta) takes 1 qubit");
                 push_rx(&mut ops, qubits[0], params[0], &mut is_clifford);
             }
             "ry" => {
-                ensure!(
-                    qubits.len() == 1 && params.len() == 1,
-                    "ry(theta) takes 1 qubit"
-                );
+                ensure!(n_q == 1 && n_params == 1, "ry(theta) takes 1 qubit");
                 push_ry(&mut ops, qubits[0], params[0], &mut is_clifford);
             }
             "rz" | "u1" | "p" => {
                 ensure!(
-                    qubits.len() == 1 && params.len() == 1,
+                    n_q == 1 && n_params == 1,
                     "{gate_name}(theta) takes 1 qubit"
                 );
                 push_rz(&mut ops, qubits[0], params[0], &mut is_clifford);
             }
             "u2" => {
-                ensure!(
-                    qubits.len() == 1 && params.len() == 2,
-                    "u2(phi, lam) takes 1 qubit"
-                );
+                ensure!(n_q == 1 && n_params == 2, "u2(phi, lam) takes 1 qubit");
                 push_rz(&mut ops, qubits[0], params[1], &mut is_clifford);
                 push_ry(&mut ops, qubits[0], FRAC_PI_2, &mut is_clifford);
                 push_rz(&mut ops, qubits[0], params[0], &mut is_clifford);
             }
             "u3" | "u" => {
                 ensure!(
-                    qubits.len() == 1 && params.len() == 3,
+                    n_q == 1 && n_params == 3,
                     "u3(theta, phi, lam) takes 1 qubit"
                 );
                 push_rz(&mut ops, qubits[0], params[2], &mut is_clifford);
@@ -552,21 +612,21 @@ pub(crate) fn parse_qasm(qasm: &str) -> Result<Circuit> {
             }
             "cx" => {
                 ensure!(
-                    qubits.len() == 2 && qubits[0] != qubits[1] && params.is_empty(),
+                    n_q == 2 && qubits[0] != qubits[1] && n_params == 0,
                     "invalid cx"
                 );
                 ops.push(Op::Cx(qubits[0], qubits[1]));
             }
             "cz" => {
                 ensure!(
-                    qubits.len() == 2 && qubits[0] != qubits[1] && params.is_empty(),
+                    n_q == 2 && qubits[0] != qubits[1] && n_params == 0,
                     "invalid cz"
                 );
                 ops.push(Op::Cz(qubits[0], qubits[1]));
             }
             "cy" => {
                 ensure!(
-                    qubits.len() == 2 && qubits[0] != qubits[1] && params.is_empty(),
+                    n_q == 2 && qubits[0] != qubits[1] && n_params == 0,
                     "invalid cy"
                 );
                 ops.push(Op::Sdg(qubits[1]));
@@ -575,14 +635,14 @@ pub(crate) fn parse_qasm(qasm: &str) -> Result<Circuit> {
             }
             "swap" => {
                 ensure!(
-                    qubits.len() == 2 && qubits[0] != qubits[1] && params.is_empty(),
+                    n_q == 2 && qubits[0] != qubits[1] && n_params == 0,
                     "invalid swap"
                 );
                 ops.push(Op::Swap(qubits[0], qubits[1]));
             }
             "rzz" => {
                 ensure!(
-                    qubits.len() == 2 && qubits[0] != qubits[1] && params.len() == 1,
+                    n_q == 2 && qubits[0] != qubits[1] && n_params == 1,
                     "invalid rzz"
                 );
                 if let Some(k) = quarter_turn(params[0]) {
@@ -598,7 +658,7 @@ pub(crate) fn parse_qasm(qasm: &str) -> Result<Circuit> {
             }
             "rxx" => {
                 ensure!(
-                    qubits.len() == 2 && qubits[0] != qubits[1] && params.len() == 1,
+                    n_q == 2 && qubits[0] != qubits[1] && n_params == 1,
                     "invalid rxx"
                 );
                 if let Some(k) = quarter_turn(params[0]) {
@@ -618,7 +678,7 @@ pub(crate) fn parse_qasm(qasm: &str) -> Result<Circuit> {
             }
             "ryy" => {
                 ensure!(
-                    qubits.len() == 2 && qubits[0] != qubits[1] && params.len() == 1,
+                    n_q == 2 && qubits[0] != qubits[1] && n_params == 1,
                     "invalid ryy"
                 );
                 if let Some(k) = quarter_turn(params[0]) {
@@ -642,7 +702,7 @@ pub(crate) fn parse_qasm(qasm: &str) -> Result<Circuit> {
             }
             "cp" | "cu1" => {
                 ensure!(
-                    qubits.len() == 2 && qubits[0] != qubits[1] && params.len() == 1,
+                    n_q == 2 && qubits[0] != qubits[1] && n_params == 1,
                     "invalid cp"
                 );
                 let half = 0.5 * params[0];
@@ -654,7 +714,7 @@ pub(crate) fn parse_qasm(qasm: &str) -> Result<Circuit> {
             }
             "crz" => {
                 ensure!(
-                    qubits.len() == 2 && qubits[0] != qubits[1] && params.len() == 1,
+                    n_q == 2 && qubits[0] != qubits[1] && n_params == 1,
                     "invalid crz"
                 );
                 let half = 0.5 * params[0];
@@ -665,11 +725,11 @@ pub(crate) fn parse_qasm(qasm: &str) -> Result<Circuit> {
             }
             "ccx" => {
                 ensure!(
-                    qubits.len() == 3
+                    n_q == 3
                         && qubits[0] != qubits[1]
                         && qubits[1] != qubits[2]
                         && qubits[0] != qubits[2]
-                        && params.is_empty(),
+                        && n_params == 0,
                     "invalid ccx"
                 );
                 let (a, b, c) = (qubits[0], qubits[1], qubits[2]);
@@ -701,113 +761,200 @@ pub(crate) fn parse_qasm(qasm: &str) -> Result<Circuit> {
     })
 }
 
-// ========================== TIER 1: CHP STABILIZER TABLEAU ==========================
+// ===== TIER 1: SHOOMAN (1960) / BATCHER (1974) BIT-SLICED STABILIZER TABLEAU =====
 
-#[derive(Clone)]
-struct Tableau {
+/// Vertically bit-sliced Clifford tableau (`64` rows processed per ALU instruction).
+struct VerticalTableau {
     n: usize,
-    words: usize,
-    /// Rows `0..n` are destabilizers; rows `n..2n` are stabilizers.
-    rows: Vec<PauliBits>,
-    /// Sign bits: `false` = `+1`, `true` = `-1`.
-    signs: Vec<bool>,
+    r_words: usize,
+    /// `x_col[q * r_words + w]`: X bits of qubit `q` across rows `64*w .. 64*w + 64`.
+    x_col: Vec<u64>,
+    z_col: Vec<u64>,
+    /// Sign bits across rows `0..2n` (`1` = `-1`, `0` = `+1`).
+    signs: Vec<u64>,
 }
 
-impl Tableau {
+impl VerticalTableau {
     fn new(n: usize) -> Self {
-        let words = n.div_ceil(64);
-        let mut rows = vec![PauliBits::IDENTITY; 2 * n];
+        let r_words = (2 * n).div_ceil(64);
+        let mut x_col = vec![0u64; n * r_words];
+        let mut z_col = vec![0u64; n * r_words];
         for i in 0..n {
-            rows[i].set(i, true, false); // destabilizer i = X_i
-            rows[n + i].set(i, false, true); // stabilizer i = Z_i
+            // Destabilizer row i has X_i; stabilizer row n + i has Z_i.
+            x_col[i * r_words + (i >> 6)] |= 1u64 << (i & 63);
+            let sr = n + i;
+            z_col[i * r_words + (sr >> 6)] |= 1u64 << (sr & 63);
         }
         Self {
             n,
-            words,
-            rows,
-            signs: vec![false; 2 * n],
+            r_words,
+            x_col,
+            z_col,
+            signs: vec![0u64; r_words],
         }
     }
 
+    #[inline]
     fn apply_clifford(&mut self, op: Op) -> Result<()> {
-        for r in 0..(2 * self.n) {
-            match op {
-                Op::H(q) => {
-                    let (x, z) = self.rows[r].get(q);
-                    let (nx, nz, flip) = conjugate_h(x, z);
-                    self.rows[r].set(q, nx, nz);
-                    self.signs[r] ^= flip;
+        let rw = self.r_words;
+        match op {
+            Op::H(q) => {
+                let off = q * rw;
+                for w in 0..rw {
+                    word_h(
+                        &mut self.x_col[off + w],
+                        &mut self.z_col[off + w],
+                        &mut self.signs[w],
+                    );
                 }
-                Op::S(q) => {
-                    let (x, z) = self.rows[r].get(q);
-                    let (nx, nz, flip) = conjugate_s(x, z);
-                    self.rows[r].set(q, nx, nz);
-                    self.signs[r] ^= flip;
-                }
-                Op::Sdg(q) => {
-                    let (x, z) = self.rows[r].get(q);
-                    let (nx, nz, flip) = conjugate_sdg(x, z);
-                    self.rows[r].set(q, nx, nz);
-                    self.signs[r] ^= flip;
-                }
-                Op::X(q) => {
-                    let (_, z) = self.rows[r].get(q);
-                    self.signs[r] ^= z;
-                }
-                Op::Z(q) => {
-                    let (x, _) = self.rows[r].get(q);
-                    self.signs[r] ^= x;
-                }
-                Op::Y(q) => {
-                    let (x, z) = self.rows[r].get(q);
-                    self.signs[r] ^= x ^ z;
-                }
-                Op::Cx(c, t) => {
-                    let (xc, zc) = self.rows[r].get(c);
-                    let (xt, zt) = self.rows[r].get(t);
-                    let (nxc, nzc, nxt, nzt, flip) = conjugate_cx(xc, zc, xt, zt);
-                    self.rows[r].set(c, nxc, nzc);
-                    self.rows[r].set(t, nxt, nzt);
-                    self.signs[r] ^= flip;
-                }
-                Op::Cz(a, b) => {
-                    let (xa, za) = self.rows[r].get(a);
-                    let (xb, zb) = self.rows[r].get(b);
-                    let (nxa, nza, nxb, nzb, flip) = conjugate_cz(xa, za, xb, zb);
-                    self.rows[r].set(a, nxa, nza);
-                    self.rows[r].set(b, nxb, nzb);
-                    self.signs[r] ^= flip;
-                }
-                Op::Swap(a, b) => {
-                    let pa = self.rows[r].get(a);
-                    let pb = self.rows[r].get(b);
-                    self.rows[r].set(a, pb.0, pb.1);
-                    self.rows[r].set(b, pa.0, pa.1);
-                }
-                _ => bail!("non-Clifford op passed to stabilizer backend"),
             }
+            Op::S(q) => {
+                let off = q * rw;
+                for w in 0..rw {
+                    word_s(
+                        self.x_col[off + w],
+                        &mut self.z_col[off + w],
+                        &mut self.signs[w],
+                    );
+                }
+            }
+            Op::Sdg(q) => {
+                let off = q * rw;
+                for w in 0..rw {
+                    word_sdg(
+                        self.x_col[off + w],
+                        &mut self.z_col[off + w],
+                        &mut self.signs[w],
+                    );
+                }
+            }
+            Op::X(q) => {
+                let off = q * rw;
+                for w in 0..rw {
+                    self.signs[w] ^= self.z_col[off + w];
+                }
+            }
+            Op::Z(q) => {
+                let off = q * rw;
+                for w in 0..rw {
+                    self.signs[w] ^= self.x_col[off + w];
+                }
+            }
+            Op::Y(q) => {
+                let off = q * rw;
+                for w in 0..rw {
+                    self.signs[w] ^= self.x_col[off + w] ^ self.z_col[off + w];
+                }
+            }
+            Op::Cx(c, t) => {
+                let oc = c * rw;
+                let ot = t * rw;
+                for w in 0..rw {
+                    let xc = self.x_col[oc + w];
+                    let zt = self.z_col[ot + w];
+                    let mut zc = self.z_col[oc + w];
+                    let mut xt = self.x_col[ot + w];
+                    word_cx(xc, &mut zc, &mut xt, zt, &mut self.signs[w]);
+                    self.z_col[oc + w] = zc;
+                    self.x_col[ot + w] = xt;
+                }
+            }
+            Op::Cz(a, b) => {
+                let oa = a * rw;
+                let ob = b * rw;
+                for w in 0..rw {
+                    let xa = self.x_col[oa + w];
+                    let xb = self.x_col[ob + w];
+                    let mut za = self.z_col[oa + w];
+                    let mut zb = self.z_col[ob + w];
+                    word_cz(xa, &mut za, xb, &mut zb, &mut self.signs[w]);
+                    self.z_col[oa + w] = za;
+                    self.z_col[ob + w] = zb;
+                }
+            }
+            Op::Swap(a, b) => {
+                let oa = a * rw;
+                let ob = b * rw;
+                for w in 0..rw {
+                    self.x_col.swap(oa + w, ob + w);
+                    self.z_col.swap(oa + w, ob + w);
+                }
+            }
+            _ => bail!("non-Clifford op passed to stabilizer backend"),
         }
         Ok(())
     }
 
-    /// Left-multiply row `dst` by row `src`: `row[dst] <- row[src] * row[dst]`.
-    fn rowmul(&mut self, dst: usize, src: usize) {
-        let mut phase: u32 =
-            if self.signs[src] { 2 } else { 0 } + if self.signs[dst] { 2 } else { 0 };
-        for q in 0..self.n {
-            let (x1, z1) = self.rows[src].get(q);
-            let (x2, z2) = self.rows[dst].get(q);
-            phase += u32::from(pauli_mul_phase(x1, z1, x2, z2));
+    /// Dual-orientation Batcher (1974) + Eklundh (1972) SWAR transpose from vertical
+    /// columns (`n x r_words`) to horizontal row form (`2n x q_words`).
+    fn to_horizontal(&self) -> HorizontalTableau {
+        let n = self.n;
+        let q_words = n.div_ceil(64);
+        let r_words = self.r_words;
+        let mut rows = vec![PauliBits::IDENTITY; 2 * n];
+        let mut signs = vec![false; 2 * n];
+        for r in 0..(2 * n) {
+            signs[r] = ((self.signs[r >> 6] >> (r & 63)) & 1) != 0;
         }
-        for w in 0..self.words {
-            self.rows[dst].x[w] ^= self.rows[src].x[w];
-            self.rows[dst].z[w] ^= self.rows[src].z[w];
+
+        let mut block_x = [0u64; 64];
+        let mut block_z = [0u64; 64];
+        for qb in 0..q_words {
+            let q_start = qb * 64;
+            let q_len = (n - q_start).min(64);
+            for rb in 0..r_words {
+                let r_start = rb * 64;
+                let r_len = (2 * n - r_start).min(64);
+                block_x.fill(0);
+                block_z.fill(0);
+                for qi in 0..q_len {
+                    let q = q_start + qi;
+                    block_x[qi] = self.x_col[q * r_words + rb];
+                    block_z[qi] = self.z_col[q * r_words + rb];
+                }
+                transpose_64x64(&mut block_x);
+                transpose_64x64(&mut block_z);
+                for ri in 0..r_len {
+                    rows[r_start + ri].x[qb] = block_x[ri];
+                    rows[r_start + ri].z[qb] = block_z[ri];
+                }
+            }
         }
-        debug_assert!(phase.is_multiple_of(2));
-        self.signs[dst] = (phase & 2) != 0;
+        HorizontalTableau {
+            n,
+            words: q_words,
+            rows,
+            signs,
+        }
+    }
+}
+
+struct HorizontalTableau {
+    n: usize,
+    words: usize,
+    rows: Vec<PauliBits>,
+    signs: Vec<bool>,
+}
+
+impl HorizontalTableau {
+    #[inline]
+    fn rowmul_slice(
+        words: usize,
+        dst: &mut PauliBits,
+        dst_sign: &mut bool,
+        src: &PauliBits,
+        src_sign: bool,
+    ) {
+        let mut phase: u32 = if src_sign { 2 } else { 0 } + if *dst_sign { 2 } else { 0 };
+        for w in 0..words {
+            phase += pauli_mul_phase_word(src.x[w], src.z[w], dst.x[w], dst.z[w]);
+            dst.x[w] ^= src.x[w];
+            dst.z[w] ^= src.z[w];
+        }
+        *dst_sign = (phase & 2) != 0;
     }
 
-    /// Exact expectation value `<psi | P | psi> in {-1, 0, +1}` in O(n^2).
+    /// Exact expectation value `<psi | P | psi> in {-1, 0, +1}` using 64-way phase popcount.
     fn expectation_pauli(&self, p: &PauliBits) -> f64 {
         for i in 0..self.n {
             if self.rows[self.n + i].anticommutes(p, self.words) {
@@ -822,12 +969,13 @@ impl Tableau {
                 if self.signs[s] {
                     phase += 2;
                 }
-                for q in 0..self.n {
-                    let (x1, z1) = acc.get(q);
-                    let (x2, z2) = self.rows[s].get(q);
-                    phase += u32::from(pauli_mul_phase(x1, z1, x2, z2));
-                }
                 for w in 0..self.words {
+                    phase += pauli_mul_phase_word(
+                        acc.x[w],
+                        acc.z[w],
+                        self.rows[s].x[w],
+                        self.rows[s].z[w],
+                    );
                     acc.x[w] ^= self.rows[s].x[w];
                     acc.z[w] ^= self.rows[s].z[w];
                 }
@@ -841,52 +989,97 @@ impl Tableau {
         }
     }
 
-    /// Projective Z-basis measurement of qubit `q` (standard CHP algorithm).
-    fn measure_z(&mut self, q: usize, rng: &mut Pcg) -> u8 {
-        let mut pivot = None;
-        for i in 0..self.n {
-            if self.rows[self.n + i].get(q).0 {
-                pivot = Some(i);
-                break;
-            }
-        }
-        if let Some(p) = pivot {
-            let sp = self.n + p;
-            for r in 0..(2 * self.n) {
-                if r != sp && self.rows[r].get(q).0 {
-                    self.rowmul(r, sp);
-                }
-            }
-            self.rows[p] = self.rows[sp];
-            self.signs[p] = self.signs[sp];
-            self.rows[sp] = PauliBits::IDENTITY;
-            self.rows[sp].set(q, false, true);
-            let outcome = u8::from(rng.uniform() < 0.5);
-            self.signs[sp] = outcome == 1;
-            outcome
-        } else {
-            // Deterministic outcome: compute sign of product of stabilizers whose destabilizer has X_q.
-            let mut acc = PauliBits::IDENTITY;
-            let mut phase: u32 = 0;
-            for i in 0..self.n {
-                if self.rows[i].get(q).0 {
-                    let s = self.n + i;
-                    if self.signs[s] {
-                        phase += 2;
-                    }
-                    for k in 0..self.n {
-                        let (x1, z1) = acc.get(k);
-                        let (x2, z2) = self.rows[s].get(k);
-                        phase += u32::from(pauli_mul_phase(x1, z1, x2, z2));
-                    }
-                    for w in 0..self.words {
-                        acc.x[w] ^= self.rows[s].x[w];
-                        acc.z[w] ^= self.rows[s].z[w];
+    /// One-time canonical F_2 Gaussian elimination of the stabilizer group into an exact
+    /// affine support subspace `x_0 + span(G_x[0..rank])`, enabling `O(n^2/64)` multi-shot
+    /// sampling with ZERO per-shot tableau cloning!
+    fn sample_shots(&self, shots: usize, seed: u64) -> BTreeMap<String, usize> {
+        let n = self.n;
+        let words = self.words;
+        let mut s_rows: Vec<PauliBits> = self.rows[n..2 * n].to_vec();
+        let mut s_signs: Vec<bool> = self.signs[n..2 * n].to_vec();
+
+        // 1. Reduce X-block of stabilizers via exact 64-way rowmul (preserving pure-Z signs).
+        let mut rank = 0usize;
+        for q in 0..n {
+            let piv = (rank..n).find(|&r| s_rows[r].get(q).0);
+            if let Some(p) = piv {
+                s_rows.swap(rank, p);
+                s_signs.swap(rank, p);
+                let src = s_rows[rank];
+                let src_sign = s_signs[rank];
+                for r in 0..n {
+                    if r != rank && s_rows[r].get(q).0 {
+                        Self::rowmul_slice(words, &mut s_rows[r], &mut s_signs[r], &src, src_sign);
                     }
                 }
+                rank += 1;
             }
-            u8::from((phase & 2) != 0)
         }
+
+        // 2. Solve `Z * x_0 = s_signs[rank..n] (mod 2)` over F_2 via RREF for one coset shift `x_0`.
+        let nz = n - rank;
+        let mut z_mat: Vec<[u64; WORDS]> = (rank..n).map(|r| s_rows[r].z).collect();
+        let mut rhs: Vec<bool> = s_signs[rank..n].to_vec();
+        let mut piv_col: Vec<usize> = Vec::with_capacity(nz);
+        let mut z_rank = 0usize;
+        for q in 0..n {
+            let w = q >> 6;
+            let bit = 1u64 << (q & 63);
+            let piv = (z_rank..nz).find(|&r| (z_mat[r][w] & bit) != 0);
+            if let Some(p) = piv {
+                z_mat.swap(z_rank, p);
+                rhs.swap(z_rank, p);
+                let prow = z_mat[z_rank];
+                let prhs = rhs[z_rank];
+                for r in 0..nz {
+                    if r != z_rank && (z_mat[r][w] & bit) != 0 {
+                        for k in 0..words {
+                            z_mat[r][k] ^= prow[k];
+                        }
+                        rhs[r] ^= prhs;
+                    }
+                }
+                piv_col.push(q);
+                z_rank += 1;
+            }
+        }
+        let mut x0 = [0u64; WORDS];
+        for r in 0..z_rank {
+            if rhs[r] {
+                let q = piv_col[r];
+                x0[q >> 6] |= 1u64 << (q & 63);
+            }
+        }
+
+        // 3. Extract X-basis generators `G_x[0..rank]` and sample `shots` bitstrings in O(rank * words)!
+        let gens: Vec<[u64; WORDS]> = (0..rank).map(|r| s_rows[r].x).collect();
+        let mut rng = Pcg::new(seed);
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut buf = vec![b'0'; n];
+        for _ in 0..shots {
+            let mut x = x0;
+            for g in &gens {
+                if rng.uniform() < 0.5 {
+                    for w in 0..words {
+                        x[w] ^= g[w];
+                    }
+                }
+            }
+            for q in 0..n {
+                buf[q] = if ((x[q >> 6] >> (q & 63)) & 1) != 0 {
+                    b'1'
+                } else {
+                    b'0'
+                };
+            }
+            let s = std::str::from_utf8(&buf).unwrap();
+            if let Some(cnt) = counts.get_mut(s) {
+                *cnt += 1;
+            } else {
+                counts.insert(s.to_owned(), 1);
+            }
+        }
+        counts
     }
 }
 
@@ -900,30 +1093,18 @@ fn run_stabilizer(
         circuit.is_clifford,
         "stabilizer backend requires a Clifford circuit"
     );
-    let mut tab = Tableau::new(circuit.n);
+    let mut vtab = VerticalTableau::new(circuit.n);
     for &op in &circuit.ops {
-        tab.apply_clifford(op)?;
+        vtab.apply_clifford(op)?;
     }
+    let htab = vtab.to_horizontal();
     let expectation = obs.map(|terms| {
         terms
             .iter()
-            .map(|(c, p)| c * tab.expectation_pauli(p))
+            .map(|(c, p)| c * htab.expectation_pauli(p))
             .sum::<f64>()
     });
-    let mut rng = Pcg::new(seed);
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for _ in 0..shots {
-        let mut copy = tab.clone();
-        let mut bits = String::with_capacity(circuit.n);
-        for q in 0..circuit.n {
-            bits.push(if copy.measure_z(q, &mut rng) == 1 {
-                '1'
-            } else {
-                '0'
-            });
-        }
-        *counts.entry(bits).or_insert(0) += 1;
-    }
+    let counts = htab.sample_shots(shots, seed);
     Ok(json!({
         "n": circuit.n,
         "gates": circuit.ops.len(),
@@ -934,28 +1115,26 @@ fn run_stabilizer(
     }))
 }
 
-// ========================== TIER 2: EXACT STATEVECTOR ==========================
+// ===== TIER 2: EXACT STATEVECTOR WITH PEEPHOLE FUSION & SPECIALIZED KERNELS =====
 
-fn apply_1q(state: &mut [C64], q: usize, u: [[C64; 2]; 2]) {
-    let bit = 1usize << q;
-    let step = bit << 1;
-    for base in (0..state.len()).step_by(step) {
-        for off in 0..bit {
-            let i0 = base + off;
-            let i1 = i0 + bit;
-            let a0 = state[i0];
-            let a1 = state[i1];
-            state[i0] = u[0][0] * a0 + u[0][1] * a1;
-            state[i1] = u[1][0] * a0 + u[1][1] * a1;
-        }
-    }
+fn mul_2x2(b: [[C64; 2]; 2], a: [[C64; 2]; 2]) -> [[C64; 2]; 2] {
+    [
+        [
+            b[0][0] * a[0][0] + b[0][1] * a[1][0],
+            b[0][0] * a[0][1] + b[0][1] * a[1][1],
+        ],
+        [
+            b[1][0] * a[0][0] + b[1][1] * a[1][0],
+            b[1][0] * a[0][1] + b[1][1] * a[1][1],
+        ],
+    ]
 }
 
 fn gate_1q_matrix(op: Op) -> Option<(usize, [[C64; 2]; 2])> {
     let z = C64::new(0.0, 0.0);
     let o = C64::new(1.0, 0.0);
     let i = C64::new(0.0, 1.0);
-    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let s2 = FRAC_1_SQRT_2;
     Some(match op {
         Op::H(q) => (
             q,
@@ -1066,40 +1245,350 @@ fn gate_2q_matrix(op: Op) -> Option<(usize, usize, [[C64; 4]; 4])> {
     })
 }
 
-fn apply_2q(state: &mut [C64], a: usize, b: usize, u: [[C64; 4]; 4]) {
-    let ba = 1usize << a;
-    let bb = 1usize << b;
-    for i00 in 0..state.len() {
-        if (i00 & ba) != 0 || (i00 & bb) != 0 {
-            continue;
-        }
-        let idx = [i00, i00 | bb, i00 | ba, i00 | ba | bb];
-        let v = [state[idx[0]], state[idx[1]], state[idx[2]], state[idx[3]]];
-        for r in 0..4 {
-            state[idx[r]] = u[r][0] * v[0] + u[r][1] * v[1] + u[r][2] * v[2] + u[r][3] * v[3];
+#[inline]
+fn apply_1q_mat(state: &mut [C64], q: usize, u: [[C64; 2]; 2]) {
+    let bit = 1usize << q;
+    let step = bit << 1;
+    let (u00, u01, u10, u11) = (u[0][0], u[0][1], u[1][0], u[1][1]);
+    for base in (0..state.len()).step_by(step) {
+        let (lo, hi) = state[base..base + step].split_at_mut(bit);
+        for (a0, a1) in lo.iter_mut().zip(hi.iter_mut()) {
+            let v0 = *a0;
+            let v1 = *a1;
+            *a0 = u00 * v0 + u01 * v1;
+            *a1 = u10 * v0 + u11 * v1;
         }
     }
 }
 
-fn statevector_expect_pauli(state: &[C64], p: &PauliBits) -> f64 {
+#[inline]
+fn apply_1q_fast(state: &mut [C64], op: Op) {
+    match op {
+        Op::H(q) => {
+            let bit = 1usize << q;
+            let step = bit << 1;
+            for base in (0..state.len()).step_by(step) {
+                let (lo, hi) = state[base..base + step].split_at_mut(bit);
+                for (a0, a1) in lo.iter_mut().zip(hi.iter_mut()) {
+                    let v0 = *a0;
+                    let v1 = *a1;
+                    *a0 = (v0 + v1) * FRAC_1_SQRT_2;
+                    *a1 = (v0 - v1) * FRAC_1_SQRT_2;
+                }
+            }
+        }
+        Op::X(q) => {
+            let bit = 1usize << q;
+            let step = bit << 1;
+            for base in (0..state.len()).step_by(step) {
+                let (lo, hi) = state[base..base + step].split_at_mut(bit);
+                lo.swap_with_slice(hi);
+            }
+        }
+        Op::Z(q) => {
+            let bit = 1usize << q;
+            let step = bit << 1;
+            for base in (0..state.len()).step_by(step) {
+                for a1 in &mut state[base + bit..base + step] {
+                    *a1 = -*a1;
+                }
+            }
+        }
+        Op::S(q) => {
+            let bit = 1usize << q;
+            let step = bit << 1;
+            for base in (0..state.len()).step_by(step) {
+                for a1 in &mut state[base + bit..base + step] {
+                    *a1 = C64::new(-a1.im, a1.re);
+                }
+            }
+        }
+        Op::Sdg(q) => {
+            let bit = 1usize << q;
+            let step = bit << 1;
+            for base in (0..state.len()).step_by(step) {
+                for a1 in &mut state[base + bit..base + step] {
+                    *a1 = C64::new(a1.im, -a1.re);
+                }
+            }
+        }
+        Op::Rz(q, t) => {
+            let (s, c) = (0.5 * t).sin_cos();
+            let em = C64::new(c, -s);
+            let ep = C64::new(c, s);
+            let bit = 1usize << q;
+            let step = bit << 1;
+            for base in (0..state.len()).step_by(step) {
+                let (lo, hi) = state[base..base + step].split_at_mut(bit);
+                for a0 in lo {
+                    *a0 *= em;
+                }
+                for a1 in hi {
+                    *a1 *= ep;
+                }
+            }
+        }
+        Op::Rx(q, t) => {
+            let (s, c) = (0.5 * t).sin_cos();
+            let bit = 1usize << q;
+            let step = bit << 1;
+            for base in (0..state.len()).step_by(step) {
+                let (lo, hi) = state[base..base + step].split_at_mut(bit);
+                for (a0, a1) in lo.iter_mut().zip(hi.iter_mut()) {
+                    let v0 = *a0;
+                    let v1 = *a1;
+                    *a0 = C64::new(c * v0.re + s * v1.im, c * v0.im - s * v1.re);
+                    *a1 = C64::new(c * v1.re + s * v0.im, c * v1.im - s * v0.re);
+                }
+            }
+        }
+        Op::Ry(q, t) => {
+            let (s, c) = (0.5 * t).sin_cos();
+            let bit = 1usize << q;
+            let step = bit << 1;
+            for base in (0..state.len()).step_by(step) {
+                let (lo, hi) = state[base..base + step].split_at_mut(bit);
+                for (a0, a1) in lo.iter_mut().zip(hi.iter_mut()) {
+                    let v0 = *a0;
+                    let v1 = *a1;
+                    *a0 = v0 * c - v1 * s;
+                    *a1 = v0 * s + v1 * c;
+                }
+            }
+        }
+        _ => {
+            if let Some((q, u)) = gate_1q_matrix(op) {
+                apply_1q_mat(state, q, u);
+            }
+        }
+    }
+}
+
+/// Branchless strided 2-qubit gate application (zero wasted iterations — visits each
+/// 4-tuple `(i00, i01, i10, i11)` exactly once!).
+#[inline]
+fn apply_2q_fast(state: &mut [C64], op: Op) {
+    let dim = state.len();
+    match op {
+        Op::Cx(c, t) => {
+            let (lo, hi) = if c < t { (c, t) } else { (t, c) };
+            let lo_b = 1usize << lo;
+            let hi_b = 1usize << hi;
+            let cb = 1usize << c;
+            let tb = 1usize << t;
+            for b_hi in (0..dim).step_by(hi_b << 1) {
+                for b_lo in (b_hi..b_hi + hi_b).step_by(lo_b << 1) {
+                    for off in 0..lo_b {
+                        let i10 = (b_lo + off) | cb;
+                        state.swap(i10, i10 | tb);
+                    }
+                }
+            }
+        }
+        Op::Cz(a, b) => {
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            let lo_b = 1usize << lo;
+            let hi_b = 1usize << hi;
+            let mask = lo_b | hi_b;
+            for b_hi in (0..dim).step_by(hi_b << 1) {
+                for b_lo in (b_hi..b_hi + hi_b).step_by(lo_b << 1) {
+                    for off in 0..lo_b {
+                        let idx = (b_lo + off) | mask;
+                        state[idx] = -state[idx];
+                    }
+                }
+            }
+        }
+        Op::Swap(a, b) => {
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            let lo_b = 1usize << lo;
+            let hi_b = 1usize << hi;
+            for b_hi in (0..dim).step_by(hi_b << 1) {
+                for b_lo in (b_hi..b_hi + hi_b).step_by(lo_b << 1) {
+                    for off in 0..lo_b {
+                        let i00 = b_lo + off;
+                        state.swap(i00 | lo_b, i00 | hi_b);
+                    }
+                }
+            }
+        }
+        Op::Rzz(a, b, t) => {
+            let (s, c) = (0.5 * t).sin_cos();
+            let em = C64::new(c, -s);
+            let ep = C64::new(c, s);
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            let lo_b = 1usize << lo;
+            let hi_b = 1usize << hi;
+            for b_hi in (0..dim).step_by(hi_b << 1) {
+                for b_lo in (b_hi..b_hi + hi_b).step_by(lo_b << 1) {
+                    for off in 0..lo_b {
+                        let i00 = b_lo + off;
+                        state[i00] *= em;
+                        state[i00 | lo_b] *= ep;
+                        state[i00 | hi_b] *= ep;
+                        state[i00 | lo_b | hi_b] *= em;
+                    }
+                }
+            }
+        }
+        Op::Rxx(a, b, t) => {
+            let (s, c) = (0.5 * t).sin_cos();
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            let lo_b = 1usize << lo;
+            let hi_b = 1usize << hi;
+            for b_hi in (0..dim).step_by(hi_b << 1) {
+                for b_lo in (b_hi..b_hi + hi_b).step_by(lo_b << 1) {
+                    for off in 0..lo_b {
+                        let i00 = b_lo + off;
+                        let i01 = i00 | lo_b;
+                        let i10 = i00 | hi_b;
+                        let i11 = i01 | hi_b;
+                        let (v00, v01, v10, v11) = (state[i00], state[i01], state[i10], state[i11]);
+                        state[i00] = C64::new(c * v00.re + s * v11.im, c * v00.im - s * v11.re);
+                        state[i11] = C64::new(c * v11.re + s * v00.im, c * v11.im - s * v00.re);
+                        state[i01] = C64::new(c * v01.re + s * v10.im, c * v01.im - s * v10.re);
+                        state[i10] = C64::new(c * v10.re + s * v01.im, c * v10.im - s * v01.re);
+                    }
+                }
+            }
+        }
+        Op::Ryy(a, b, t) => {
+            let (s, c) = (0.5 * t).sin_cos();
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            let lo_b = 1usize << lo;
+            let hi_b = 1usize << hi;
+            for b_hi in (0..dim).step_by(hi_b << 1) {
+                for b_lo in (b_hi..b_hi + hi_b).step_by(lo_b << 1) {
+                    for off in 0..lo_b {
+                        let i00 = b_lo + off;
+                        let i01 = i00 | lo_b;
+                        let i10 = i00 | hi_b;
+                        let i11 = i01 | hi_b;
+                        let (v00, v01, v10, v11) = (state[i00], state[i01], state[i10], state[i11]);
+                        state[i00] = C64::new(c * v00.re - s * v11.im, c * v00.im + s * v11.re);
+                        state[i11] = C64::new(c * v11.re - s * v00.im, c * v11.im + s * v00.re);
+                        state[i01] = C64::new(c * v01.re + s * v10.im, c * v01.im - s * v10.re);
+                        state[i10] = C64::new(c * v10.re + s * v01.im, c * v10.im - s * v01.re);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+enum FusedOp {
+    Single(Op),
+    Fused1q(usize, [[C64; 2]; 2]),
+    Two(Op),
+}
+
+/// Peephole circuit optimizer for statevector execution:
+/// - Fuses `CX(c, t); Rz(t, theta); CX(c, t)` into a single diagonal `Rzz(c, t, theta)`!
+/// - Fuses consecutive 1-qubit gates on the same qubit into a single 2x2 unitary.
+fn fuse_ops_for_statevector(n: usize, ops: &[Op]) -> Vec<FusedOp> {
+    // Pass 1: peephole `CX(c, t); Rz/Z/S/Sdg(t); CX(c, t) -> Rzz(c, t, theta)`
+    let mut pass1: Vec<Op> = Vec::with_capacity(ops.len());
+    let mut i = 0usize;
+    while i < ops.len() {
+        if i + 2 < ops.len() {
+            if let (Op::Cx(c1, t1), mid, Op::Cx(c2, t2)) = (ops[i], ops[i + 1], ops[i + 2]) {
+                if c1 == c2 && t1 == t2 {
+                    let angle = match mid {
+                        Op::Rz(q, th) if q == t1 => Some(th),
+                        Op::Z(q) if q == t1 => Some(PI),
+                        Op::S(q) if q == t1 => Some(FRAC_PI_2),
+                        Op::Sdg(q) if q == t1 => Some(-FRAC_PI_2),
+                        _ => None,
+                    };
+                    if let Some(th) = angle {
+                        pass1.push(Op::Rzz(c1, t1, th));
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+        }
+        pass1.push(ops[i]);
+        i += 1;
+    }
+
+    // Pass 2: defer and fuse adjacent 1q gates per qubit until a 2q gate touches that qubit.
+    type Pending1q = Option<(Op, [[C64; 2]; 2], usize)>;
+    let mut pending: Vec<Pending1q> = vec![None; n];
+    let mut out = Vec::with_capacity(pass1.len());
+    let flush = |q: usize, pending: &mut [Pending1q], out: &mut Vec<FusedOp>| {
+        if let Some((first_op, mat, count)) = pending[q].take() {
+            if count == 1 {
+                out.push(FusedOp::Single(first_op));
+            } else {
+                out.push(FusedOp::Fused1q(q, mat));
+            }
+        }
+    };
+    for op in pass1 {
+        if let Some((q, m)) = gate_1q_matrix(op) {
+            match pending[q] {
+                None => pending[q] = Some((op, m, 1)),
+                Some((first_op, cur, cnt)) => {
+                    pending[q] = Some((first_op, mul_2x2(m, cur), cnt + 1));
+                }
+            }
+        } else {
+            let (a, b) = match op {
+                Op::Cx(a, b)
+                | Op::Cz(a, b)
+                | Op::Swap(a, b)
+                | Op::Rxx(a, b, _)
+                | Op::Ryy(a, b, _)
+                | Op::Rzz(a, b, _) => (a, b),
+                _ => unreachable!(),
+            };
+            flush(a, &mut pending, &mut out);
+            flush(b, &mut pending, &mut out);
+            out.push(FusedOp::Two(op));
+        }
+    }
+    for q in 0..n {
+        flush(q, &mut pending, &mut out);
+    }
+    out
+}
+
+fn statevector_expect_pauli(state: &[C64], probs: &[f64], p: &PauliBits) -> f64 {
     let xm = p.x[0] as usize;
     let zm = p.z[0] as usize;
-    let ym = xm & zm;
-    let y_cnt = ym.count_ones();
-    let phases = [
-        C64::new(1.0, 0.0),
-        C64::new(0.0, 1.0),
-        C64::new(-1.0, 0.0),
-        C64::new(0.0, -1.0),
-    ];
+    if xm == 0 {
+        if zm == 0 {
+            return probs.iter().sum();
+        }
+        let mut sum = 0.0;
+        for (ket, &pr) in probs.iter().enumerate() {
+            if (ket & zm).count_ones() & 1 == 0 {
+                sum += pr;
+            } else {
+                sum -= pr;
+            }
+        }
+        return sum;
+    }
+    let y_cnt = (xm & zm).count_ones();
     let mut sum = 0.0;
-    for (ket, &amp) in state.iter().enumerate() {
+    // Pair `(ket, bra = ket ^ xm)` once each (`ket < bra`), halving work!
+    for ket in 0..state.len() {
         let bra = ket ^ xm;
-        // P |ket> = i^{y_cnt} * (-1)^{popcnt(ket & zm)} |ket ^ xm>
-        // Wait: Y|0> = i|1>, Y|1> = -i|0> = i * (-1)^1 |0>; Z|0>=|0>, Z|1>=-|1>; X|0>=|1>, X|1>=|0>.
+        if ket > bra {
+            continue;
+        }
+        let prod = state[bra].conj() * state[ket];
         let z_parity = (ket & zm).count_ones();
-        let ph = phases[((y_cnt + 2 * z_parity) & 3) as usize];
-        sum += (state[bra].conj() * ph * amp).re;
+        let val = match (y_cnt + 2 * z_parity) & 3 {
+            0 => prod.re,
+            1 => -prod.im,
+            2 => -prod.re,
+            _ => prod.im,
+        };
+        sum += 2.0 * val;
     }
     sum
 }
@@ -1117,36 +1606,48 @@ fn run_statevector(
     let dim = 1usize << circuit.n;
     let mut state = vec![C64::new(0.0, 0.0); dim];
     state[0] = C64::new(1.0, 0.0);
-    for &op in &circuit.ops {
-        if let Some((q, u)) = gate_1q_matrix(op) {
-            apply_1q(&mut state, q, u);
-        } else if let Some((a, b, u)) = gate_2q_matrix(op) {
-            apply_2q(&mut state, a, b, u);
+    let fused = fuse_ops_for_statevector(circuit.n, &circuit.ops);
+    for fop in fused {
+        match fop {
+            FusedOp::Single(op) => apply_1q_fast(&mut state, op),
+            FusedOp::Fused1q(q, u) => apply_1q_mat(&mut state, q, u),
+            FusedOp::Two(op) => apply_2q_fast(&mut state, op),
         }
     }
-    let expectation = obs.map(|terms| {
-        terms
-            .iter()
-            .map(|(c, p)| c * statevector_expect_pauli(&state, p))
-            .sum::<f64>()
-    });
 
-    // Exact Born CDF sampling
+    // Compute Born probabilities ONCE and reuse for BOTH diagonal observables AND CDF sampling.
+    let mut probs = Vec::with_capacity(dim);
     let mut cdf = Vec::with_capacity(dim);
     let mut acc = 0.0;
     for amp in &state {
-        acc += amp.norm_sqr();
+        let pr = amp.norm_sqr();
+        probs.push(pr);
+        acc += pr;
         cdf.push(acc);
     }
+
+    let expectation = obs.map(|terms| {
+        terms
+            .iter()
+            .map(|(c, p)| c * statevector_expect_pauli(&state, &probs, p))
+            .sum::<f64>()
+    });
+
     let mut rng = Pcg::new(seed);
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut buf = vec![b'0'; circuit.n];
     for _ in 0..shots {
         let r = rng.uniform() * acc;
         let idx = cdf.partition_point(|&c| c < r).min(dim - 1);
-        let bits: String = (0..circuit.n)
-            .map(|q| if (idx >> q) & 1 == 1 { '1' } else { '0' })
-            .collect();
-        *counts.entry(bits).or_insert(0) += 1;
+        for (q, byte) in buf.iter_mut().enumerate() {
+            *byte = if (idx >> q) & 1 == 1 { b'1' } else { b'0' };
+        }
+        let s = std::str::from_utf8(&buf).unwrap();
+        if let Some(cnt) = counts.get_mut(s) {
+            *cnt += 1;
+        } else {
+            counts.insert(s.to_owned(), 1);
+        }
     }
 
     Ok(json!({
@@ -1159,36 +1660,346 @@ fn run_statevector(
     }))
 }
 
-// ========================== TIER 3: SPARSE PAULI PROPAGATION ==========================
+// ===== TIER 3: SPARSE PAULI PROPAGATION (CAUSAL LIGHT-CONE + IN-PLACE CLIFFORDS) =====
 
-/// Heisenberg backward conjugation `U^dagger P U` of a single Pauli term by a Pauli rotation
-/// `R_G(theta) = exp(-i theta/2 G)` where `G` is supported on 1 or 2 qubits.
-fn rotate_pauli_backward(
+#[inline]
+fn support_has(sup: &[u64; WORDS], q: usize) -> bool {
+    (sup[q >> 6] & (1u64 << (q & 63))) != 0
+}
+
+#[inline]
+fn support_set(sup: &mut [u64; WORDS], q: usize) {
+    sup[q >> 6] |= 1u64 << (q & 63);
+}
+
+#[inline]
+fn rotate_pauli_1q_precomp(
     p: &PauliBits,
-    g_qubits: &[(usize, bool, bool)],
-    theta: f64,
+    q: usize,
+    gx: bool,
+    gz: bool,
+    sin_t: f64,
+    cos_t: f64,
 ) -> Option<(PauliBits, f64, f64)> {
-    // Check anticommutation between P and G on G's support.
-    let mut anti = false;
-    for &(q, gx, gz) in g_qubits {
-        let (px, pz) = p.get(q);
-        anti ^= (gx && pz) ^ (gz && px);
+    let (px, pz) = p.get(q);
+    if !((gx && pz) ^ (gz && px)) {
+        return None;
     }
+    let mut next = *p;
+    let phase = (1 + pauli_mul_phase(gx, gz, px, pz)) & 3;
+    next.set(q, gx ^ px, gz ^ pz);
+    let sign = if phase == 2 { -1.0 } else { 1.0 };
+    Some((next, cos_t, sign * sin_t))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn rotate_pauli_2q_precomp(
+    p: &PauliBits,
+    a: usize,
+    gax: bool,
+    gaz: bool,
+    b: usize,
+    gbx: bool,
+    gbz: bool,
+    sin_t: f64,
+    cos_t: f64,
+) -> Option<(PauliBits, f64, f64)> {
+    let (pax, paz) = p.get(a);
+    let (pbx, pbz) = p.get(b);
+    let anti = ((gax && paz) ^ (gaz && pax)) ^ ((gbx && pbz) ^ (gbz && pbx));
     if !anti {
         return None;
     }
-    // R_G(theta)^dagger P R_G(theta) = cos(theta) P + sin(theta) (i * G * P)
     let mut next = *p;
-    let mut phase: u8 = 1; // leading factor of `i`
-    for &(q, gx, gz) in g_qubits {
-        let (px, pz) = p.get(q);
-        phase = (phase + pauli_mul_phase(gx, gz, px, pz)) & 3;
-        next.set(q, gx ^ px, gz ^ pz);
-    }
-    debug_assert!(phase == 0 || phase == 2);
+    let phase = (1 + pauli_mul_phase(gax, gaz, pax, paz) + pauli_mul_phase(gbx, gbz, pbx, pbz)) & 3;
+    next.set(a, gax ^ pax, gaz ^ paz);
+    next.set(b, gbx ^ pbx, gbz ^ pbz);
     let sign = if phase == 2 { -1.0 } else { 1.0 };
-    let (s, c) = theta.sin_cos();
-    Some((next, c, sign * s))
+    Some((next, cos_t, sign * sin_t))
+}
+
+/// Generic active-word Sparse Pauli Propagation loop (`W = 1` for `<= 64` qubits,
+/// `W = 2` for `<= 128`, `W = 8` for `<= 512`).
+fn run_pauli_w<const W: usize>(
+    circuit: &Circuit,
+    obs: &[(f64, PauliBits)],
+    truncation: f64,
+    max_terms: usize,
+) -> (f64, f64, usize) {
+    let mut combine: FxHashMap<CompactPauli<W>, f64> = FxHashMap::default();
+    let to_key = |p: &PauliBits| -> CompactPauli<W> {
+        let mut x = [0u64; W];
+        let mut z = [0u64; W];
+        x.copy_from_slice(&p.x[..W]);
+        z.copy_from_slice(&p.z[..W]);
+        CompactPauli { x, z }
+    };
+    let from_key = |k: CompactPauli<W>| -> PauliBits {
+        let mut p = PauliBits::IDENTITY;
+        p.x[..W].copy_from_slice(&k.x);
+        p.z[..W].copy_from_slice(&k.z);
+        p
+    };
+
+    for &(c, p) in obs {
+        *combine.entry(to_key(&p)).or_insert(0.0) += c;
+    }
+    let mut terms: Vec<(PauliBits, f64)> = combine
+        .drain()
+        .filter(|&(_, c)| c.abs() > 0.0)
+        .map(|(k, c)| (from_key(k), c))
+        .collect();
+    let mut support = [0u64; WORDS];
+    for (p, _) in &terms {
+        for w in 0..W {
+            support[w] |= p.x[w] | p.z[w];
+        }
+    }
+    let mut discarded_l1 = 0.0f64;
+
+    for &op in circuit.ops.iter().rev() {
+        // Fast backward causal light-cone gate skip in O(1)!
+        match op {
+            Op::H(q)
+            | Op::S(q)
+            | Op::Sdg(q)
+            | Op::X(q)
+            | Op::Y(q)
+            | Op::Z(q)
+            | Op::Rx(q, _)
+            | Op::Ry(q, _)
+            | Op::Rz(q, _) => {
+                if !support_has(&support, q) {
+                    continue;
+                }
+            }
+            Op::Cx(a, b)
+            | Op::Cz(a, b)
+            | Op::Swap(a, b)
+            | Op::Rxx(a, b, _)
+            | Op::Ryy(a, b, _)
+            | Op::Rzz(a, b, _) => {
+                if !support_has(&support, a) && !support_has(&support, b) {
+                    continue;
+                }
+            }
+        }
+
+        // Bijective Clifford & Pauli gates update `terms` 100% IN PLACE (zero hashing!).
+        match op {
+            Op::H(q) => {
+                for (p, c) in &mut terms {
+                    let (x, z) = p.get(q);
+                    let (nx, nz, flip) = conjugate_h(x, z);
+                    p.set(q, nx, nz);
+                    if flip {
+                        *c = -*c;
+                    }
+                }
+                continue;
+            }
+            Op::S(q) => {
+                for (p, c) in &mut terms {
+                    let (x, z) = p.get(q);
+                    let (nx, nz, flip) = conjugate_sdg(x, z);
+                    p.set(q, nx, nz);
+                    if flip {
+                        *c = -*c;
+                    }
+                }
+                continue;
+            }
+            Op::Sdg(q) => {
+                for (p, c) in &mut terms {
+                    let (x, z) = p.get(q);
+                    let (nx, nz, flip) = conjugate_s(x, z);
+                    p.set(q, nx, nz);
+                    if flip {
+                        *c = -*c;
+                    }
+                }
+                continue;
+            }
+            Op::X(q) => {
+                for (p, c) in &mut terms {
+                    if p.get(q).1 {
+                        *c = -*c;
+                    }
+                }
+                continue;
+            }
+            Op::Z(q) => {
+                for (p, c) in &mut terms {
+                    if p.get(q).0 {
+                        *c = -*c;
+                    }
+                }
+                continue;
+            }
+            Op::Y(q) => {
+                for (p, c) in &mut terms {
+                    let (x, z) = p.get(q);
+                    if x ^ z {
+                        *c = -*c;
+                    }
+                }
+                continue;
+            }
+            Op::Cx(a, b) => {
+                for (p, c) in &mut terms {
+                    let (xa, za) = p.get(a);
+                    let (xb, zb) = p.get(b);
+                    let (nxa, nza, nxb, nzb, flip) = conjugate_cx(xa, za, xb, zb);
+                    p.set(a, nxa, nza);
+                    p.set(b, nxb, nzb);
+                    if flip {
+                        *c = -*c;
+                    }
+                }
+                support_set(&mut support, a);
+                support_set(&mut support, b);
+                continue;
+            }
+            Op::Cz(a, b) => {
+                for (p, c) in &mut terms {
+                    let (xa, za) = p.get(a);
+                    let (xb, zb) = p.get(b);
+                    let (nxa, nza, nxb, nzb, flip) = conjugate_cz(xa, za, xb, zb);
+                    p.set(a, nxa, nza);
+                    p.set(b, nxb, nzb);
+                    if flip {
+                        *c = -*c;
+                    }
+                }
+                support_set(&mut support, a);
+                support_set(&mut support, b);
+                continue;
+            }
+            Op::Swap(a, b) => {
+                for (p, _) in &mut terms {
+                    let pa = p.get(a);
+                    let pb = p.get(b);
+                    p.set(a, pb.0, pb.1);
+                    p.set(b, pa.0, pa.1);
+                }
+                support_set(&mut support, a);
+                support_set(&mut support, b);
+                continue;
+            }
+            _ => {}
+        }
+
+        // Non-Clifford rotations: hoist sin_cos ONCE and combine in reusable active-word FxHashMap.
+        combine.clear();
+        combine.reserve(terms.len() * 2);
+        match op {
+            Op::Rx(q, t) => {
+                let (s, co) = t.sin_cos();
+                for &(p, c) in &terms {
+                    if let Some((qb, w0, w1)) = rotate_pauli_1q_precomp(&p, q, true, false, s, co) {
+                        *combine.entry(to_key(&p)).or_insert(0.0) += c * w0;
+                        *combine.entry(to_key(&qb)).or_insert(0.0) += c * w1;
+                    } else {
+                        *combine.entry(to_key(&p)).or_insert(0.0) += c;
+                    }
+                }
+            }
+            Op::Ry(q, t) => {
+                let (s, co) = t.sin_cos();
+                for &(p, c) in &terms {
+                    if let Some((qb, w0, w1)) = rotate_pauli_1q_precomp(&p, q, true, true, s, co) {
+                        *combine.entry(to_key(&p)).or_insert(0.0) += c * w0;
+                        *combine.entry(to_key(&qb)).or_insert(0.0) += c * w1;
+                    } else {
+                        *combine.entry(to_key(&p)).or_insert(0.0) += c;
+                    }
+                }
+            }
+            Op::Rz(q, t) => {
+                let (s, co) = t.sin_cos();
+                for &(p, c) in &terms {
+                    if let Some((qb, w0, w1)) = rotate_pauli_1q_precomp(&p, q, false, true, s, co) {
+                        *combine.entry(to_key(&p)).or_insert(0.0) += c * w0;
+                        *combine.entry(to_key(&qb)).or_insert(0.0) += c * w1;
+                    } else {
+                        *combine.entry(to_key(&p)).or_insert(0.0) += c;
+                    }
+                }
+            }
+            Op::Rxx(a, b, t) => {
+                let (s, co) = t.sin_cos();
+                support_set(&mut support, a);
+                support_set(&mut support, b);
+                for &(p, c) in &terms {
+                    if let Some((qb, w0, w1)) =
+                        rotate_pauli_2q_precomp(&p, a, true, false, b, true, false, s, co)
+                    {
+                        *combine.entry(to_key(&p)).or_insert(0.0) += c * w0;
+                        *combine.entry(to_key(&qb)).or_insert(0.0) += c * w1;
+                    } else {
+                        *combine.entry(to_key(&p)).or_insert(0.0) += c;
+                    }
+                }
+            }
+            Op::Ryy(a, b, t) => {
+                let (s, co) = t.sin_cos();
+                support_set(&mut support, a);
+                support_set(&mut support, b);
+                for &(p, c) in &terms {
+                    if let Some((qb, w0, w1)) =
+                        rotate_pauli_2q_precomp(&p, a, true, true, b, true, true, s, co)
+                    {
+                        *combine.entry(to_key(&p)).or_insert(0.0) += c * w0;
+                        *combine.entry(to_key(&qb)).or_insert(0.0) += c * w1;
+                    } else {
+                        *combine.entry(to_key(&p)).or_insert(0.0) += c;
+                    }
+                }
+            }
+            Op::Rzz(a, b, t) => {
+                let (s, co) = t.sin_cos();
+                support_set(&mut support, a);
+                support_set(&mut support, b);
+                for &(p, c) in &terms {
+                    if let Some((qb, w0, w1)) =
+                        rotate_pauli_2q_precomp(&p, a, false, true, b, false, true, s, co)
+                    {
+                        *combine.entry(to_key(&p)).or_insert(0.0) += c * w0;
+                        *combine.entry(to_key(&qb)).or_insert(0.0) += c * w1;
+                    } else {
+                        *combine.entry(to_key(&p)).or_insert(0.0) += c;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        terms.clear();
+        for (k, c) in combine.drain() {
+            let a = c.abs();
+            if a < truncation {
+                discarded_l1 += a;
+            } else {
+                terms.push((from_key(k), c));
+            }
+        }
+        if terms.len() > max_terms {
+            // O(T) selection instead of O(T log T) full sort.
+            terms.select_nth_unstable_by(max_terms, |a, b| b.1.abs().total_cmp(&a.1.abs()));
+            for &(_, c) in &terms[max_terms..] {
+                discarded_l1 += c.abs();
+            }
+            terms.truncate(max_terms);
+        }
+    }
+
+    let expectation: f64 = terms
+        .iter()
+        .filter(|(p, _)| p.is_diagonal(W))
+        .map(|&(_, c)| c)
+        .sum();
+    (expectation, discarded_l1, terms.len())
 }
 
 fn run_pauli(
@@ -1198,188 +2009,13 @@ fn run_pauli(
     max_terms: usize,
 ) -> Result<Value> {
     let obs = obs.context("pauli backend requires an observable")?;
-    let words = circuit.n.div_ceil(64);
-    let mut map: HashMap<PauliBits, f64> = HashMap::new();
-    for &(c, p) in obs {
-        *map.entry(p).or_insert(0.0) += c;
-    }
-    let mut discarded_l1 = 0.0f64;
-
-    for &op in circuit.ops.iter().rev() {
-        let mut next: HashMap<PauliBits, f64> = HashMap::with_capacity(map.len());
-        match op {
-            Op::H(q) => {
-                for (mut p, c) in map.drain() {
-                    let (x, z) = p.get(q);
-                    let (nx, nz, flip) = conjugate_h(x, z);
-                    p.set(q, nx, nz);
-                    *next.entry(p).or_insert(0.0) += if flip { -c } else { c };
-                }
-            }
-            Op::S(q) => {
-                // Backward conjugation of S is S^dagger P S!
-                for (mut p, c) in map.drain() {
-                    let (x, z) = p.get(q);
-                    let (nx, nz, flip) = conjugate_sdg(x, z);
-                    p.set(q, nx, nz);
-                    *next.entry(p).or_insert(0.0) += if flip { -c } else { c };
-                }
-            }
-            Op::Sdg(q) => {
-                // Backward conjugation of S^dagger is S P S^dagger!
-                for (mut p, c) in map.drain() {
-                    let (x, z) = p.get(q);
-                    let (nx, nz, flip) = conjugate_s(x, z);
-                    p.set(q, nx, nz);
-                    *next.entry(p).or_insert(0.0) += if flip { -c } else { c };
-                }
-            }
-            Op::X(q) => {
-                for (p, c) in map.drain() {
-                    let (_, z) = p.get(q);
-                    *next.entry(p).or_insert(0.0) += if z { -c } else { c };
-                }
-            }
-            Op::Z(q) => {
-                for (p, c) in map.drain() {
-                    let (x, _) = p.get(q);
-                    *next.entry(p).or_insert(0.0) += if x { -c } else { c };
-                }
-            }
-            Op::Y(q) => {
-                for (p, c) in map.drain() {
-                    let (x, z) = p.get(q);
-                    *next.entry(p).or_insert(0.0) += if x ^ z { -c } else { c };
-                }
-            }
-            Op::Cx(a, b) => {
-                for (mut p, c) in map.drain() {
-                    let (xa, za) = p.get(a);
-                    let (xb, zb) = p.get(b);
-                    let (nxa, nza, nxb, nzb, flip) = conjugate_cx(xa, za, xb, zb);
-                    p.set(a, nxa, nza);
-                    p.set(b, nxb, nzb);
-                    *next.entry(p).or_insert(0.0) += if flip { -c } else { c };
-                }
-            }
-            Op::Cz(a, b) => {
-                for (mut p, c) in map.drain() {
-                    let (xa, za) = p.get(a);
-                    let (xb, zb) = p.get(b);
-                    let (nxa, nza, nxb, nzb, flip) = conjugate_cz(xa, za, xb, zb);
-                    p.set(a, nxa, nza);
-                    p.set(b, nxb, nzb);
-                    *next.entry(p).or_insert(0.0) += if flip { -c } else { c };
-                }
-            }
-            Op::Swap(a, b) => {
-                for (mut p, c) in map.drain() {
-                    let pa = p.get(a);
-                    let pb = p.get(b);
-                    p.set(a, pb.0, pb.1);
-                    p.set(b, pa.0, pa.1);
-                    *next.entry(p).or_insert(0.0) += c;
-                }
-            }
-            Op::Rx(q, t) => {
-                for (p, c) in map.drain() {
-                    if let Some((q_bits, w0, w1)) =
-                        rotate_pauli_backward(&p, &[(q, true, false)], t)
-                    {
-                        *next.entry(p).or_insert(0.0) += c * w0;
-                        *next.entry(q_bits).or_insert(0.0) += c * w1;
-                    } else {
-                        *next.entry(p).or_insert(0.0) += c;
-                    }
-                }
-            }
-            Op::Ry(q, t) => {
-                for (p, c) in map.drain() {
-                    if let Some((q_bits, w0, w1)) = rotate_pauli_backward(&p, &[(q, true, true)], t)
-                    {
-                        *next.entry(p).or_insert(0.0) += c * w0;
-                        *next.entry(q_bits).or_insert(0.0) += c * w1;
-                    } else {
-                        *next.entry(p).or_insert(0.0) += c;
-                    }
-                }
-            }
-            Op::Rz(q, t) => {
-                for (p, c) in map.drain() {
-                    if let Some((q_bits, w0, w1)) =
-                        rotate_pauli_backward(&p, &[(q, false, true)], t)
-                    {
-                        *next.entry(p).or_insert(0.0) += c * w0;
-                        *next.entry(q_bits).or_insert(0.0) += c * w1;
-                    } else {
-                        *next.entry(p).or_insert(0.0) += c;
-                    }
-                }
-            }
-            Op::Rxx(a, b, t) => {
-                for (p, c) in map.drain() {
-                    if let Some((q_bits, w0, w1)) =
-                        rotate_pauli_backward(&p, &[(a, true, false), (b, true, false)], t)
-                    {
-                        *next.entry(p).or_insert(0.0) += c * w0;
-                        *next.entry(q_bits).or_insert(0.0) += c * w1;
-                    } else {
-                        *next.entry(p).or_insert(0.0) += c;
-                    }
-                }
-            }
-            Op::Ryy(a, b, t) => {
-                for (p, c) in map.drain() {
-                    if let Some((q_bits, w0, w1)) =
-                        rotate_pauli_backward(&p, &[(a, true, true), (b, true, true)], t)
-                    {
-                        *next.entry(p).or_insert(0.0) += c * w0;
-                        *next.entry(q_bits).or_insert(0.0) += c * w1;
-                    } else {
-                        *next.entry(p).or_insert(0.0) += c;
-                    }
-                }
-            }
-            Op::Rzz(a, b, t) => {
-                for (p, c) in map.drain() {
-                    if let Some((q_bits, w0, w1)) =
-                        rotate_pauli_backward(&p, &[(a, false, true), (b, false, true)], t)
-                    {
-                        *next.entry(p).or_insert(0.0) += c * w0;
-                        *next.entry(q_bits).or_insert(0.0) += c * w1;
-                    } else {
-                        *next.entry(p).or_insert(0.0) += c;
-                    }
-                }
-            }
-        }
-        // Threshold truncation + max_terms cap, accumulating exact L1 discarded weight.
-        next.retain(|_, c| {
-            let a = c.abs();
-            if a < truncation {
-                discarded_l1 += a;
-                false
-            } else {
-                true
-            }
-        });
-        if next.len() > max_terms {
-            let mut items: Vec<(PauliBits, f64)> = next.into_iter().collect();
-            items.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-            for &(_, c) in &items[max_terms..] {
-                discarded_l1 += c.abs();
-            }
-            next = items.into_iter().take(max_terms).collect();
-        }
-        map = next;
-    }
-
-    // Evaluate `<0^n | O_heisenberg | 0^n>` = sum over pure I/Z strings.
-    let expectation: f64 = map
-        .iter()
-        .filter(|(p, _)| p.is_diagonal(words))
-        .map(|(_, &c)| c)
-        .sum();
+    let (expectation, discarded_l1, retained) = if circuit.n <= 64 {
+        run_pauli_w::<1>(circuit, obs, truncation, max_terms)
+    } else if circuit.n <= 128 {
+        run_pauli_w::<2>(circuit, obs, truncation, max_terms)
+    } else {
+        run_pauli_w::<8>(circuit, obs, truncation, max_terms)
+    };
 
     Ok(json!({
         "n": circuit.n,
@@ -1387,18 +2023,18 @@ fn run_pauli(
         "method": "pauli",
         "expectation": expectation,
         "error_bound": discarded_l1,
-        "terms_retained": map.len(),
+        "terms_retained": retained,
         "counts": null,
     }))
 }
 
-// ========================== TIER 4: 1D MATRIX PRODUCT STATE ==========================
+// ===== TIER 4: 1D MATRIX PRODUCT STATE (PERMUTATION-TRACKED + DIRECT THETA) =====
 
 #[derive(Clone)]
 pub(crate) struct Site {
     pub(crate) chi_l: usize,
     pub(crate) chi_r: usize,
-    /// Two matrices `[s=0, s=1]`, each `chi_l x chi_r` stored row-major.
+    /// Two matrices `[s=0, s=1]`, each `chi_l x chi_r`.
     pub(crate) data: [DMatrix<C64>; 2],
 }
 
@@ -1406,6 +2042,10 @@ pub(crate) struct Mps {
     pub(crate) sites: Vec<Site>,
     pub(crate) max_bond: usize,
     pub(crate) discarded_weight: f64,
+    /// Logical qubit `q` currently resides at physical MPS site `q2s[q]`.
+    q2s: Vec<usize>,
+    /// Physical MPS site `s` currently holds logical qubit `s2q[s]`.
+    s2q: Vec<usize>,
 }
 
 impl Mps {
@@ -1425,11 +2065,14 @@ impl Mps {
             sites,
             max_bond,
             discarded_weight: 0.0,
+            q2s: (0..n).collect(),
+            s2q: (0..n).collect(),
         }
     }
 
     pub(crate) fn apply_1q(&mut self, q: usize, u: [[C64; 2]; 2]) {
-        let s = &mut self.sites[q];
+        let site_idx = self.q2s[q];
+        let s = &mut self.sites[site_idx];
         let a0 = &s.data[0];
         let a1 = &s.data[1];
         let b0 = a0 * u[0][0] + a1 * u[0][1];
@@ -1437,13 +2080,12 @@ impl Mps {
         s.data = [b0, b1];
     }
 
-    /// Apply a 2-qubit unitary `u` (indexed by `2*s_i + s_{i+1}`) to adjacent sites `(i, i+1)`
-    /// and re-split with SVD truncated to `max_bond`.
+    /// Apply a 2-qubit unitary `u` to adjacent physical sites `(i, i+1)` and SVD-truncate.
+    /// Accumulates directly into `theta` (eliminating 4 intermediate `DMatrix` allocations).
     pub(crate) fn apply_adjacent_2q(&mut self, i: usize, u: [[C64; 4]; 4]) {
         let chi_l = self.sites[i].chi_l;
         let chi_r = self.sites[i + 1].chi_r;
 
-        // Form 2-site tensor theta[s0, s1] of shape (chi_l x chi_r)
         let t00 = &self.sites[i].data[0] * &self.sites[i + 1].data[0];
         let t01 = &self.sites[i].data[0] * &self.sites[i + 1].data[1];
         let t10 = &self.sites[i].data[1] * &self.sites[i + 1].data[0];
@@ -1454,15 +2096,16 @@ impl Mps {
         for (out_idx, row) in u.iter().enumerate() {
             let s0 = out_idx >> 1;
             let s1 = out_idx & 1;
-            let mut block = DMatrix::<C64>::zeros(chi_l, chi_r);
+            let r_off = s0 * chi_l;
+            let c_off = s1 * chi_r;
             for (in_idx, &coeff) in row.iter().enumerate() {
                 if coeff.norm_sqr() > 0.0 {
-                    block += raw[in_idx] * coeff;
-                }
-            }
-            for r in 0..chi_l {
-                for c in 0..chi_r {
-                    theta[(s0 * chi_l + r, s1 * chi_r + c)] = block[(r, c)];
+                    let src = raw[in_idx];
+                    for c in 0..chi_r {
+                        for r in 0..chi_l {
+                            theta[(r_off + r, c_off + c)] += src[(r, c)] * coeff;
+                        }
+                    }
                 }
             }
         }
@@ -1516,11 +2159,26 @@ impl Mps {
         };
     }
 
+    fn swap_physical(&mut self, i: usize, swap_m: [[C64; 4]; 4]) {
+        self.apply_adjacent_2q(i, swap_m);
+        let qa = self.s2q[i];
+        let qb = self.s2q[i + 1];
+        self.s2q.swap(i, i + 1);
+        self.q2s[qa] = i + 1;
+        self.q2s[qb] = i;
+    }
+
+    /// Apply 2-qubit gate on logical qubits `(a, b)` using permutation tracking: moves the
+    /// two qubits adjacent WITHOUT swapping back (halving O(chi^3) SWAP SVDs!).
     pub(crate) fn apply_2q(&mut self, a: usize, b: usize, u: [[C64; 4]; 4]) {
-        let (_, _, swap_m) = gate_2q_matrix(Op::Swap(0, 1)).unwrap();
-        let (lo, hi, swapped) = if a < b { (a, b, false) } else { (b, a, true) };
+        let sa = self.q2s[a];
+        let sb = self.q2s[b];
+        let (lo, hi, swapped) = if sa < sb {
+            (sa, sb, false)
+        } else {
+            (sb, sa, true)
+        };
         let eff_u = if swapped {
-            // Re-index u for (b, a) -> (a, b) ordering
             let perm = [0, 2, 1, 3];
             let mut m = [[C64::new(0.0, 0.0); 4]; 4];
             for r in 0..4 {
@@ -1532,95 +2190,158 @@ impl Mps {
         } else {
             u
         };
-        for k in (lo + 1..hi).rev() {
-            self.apply_adjacent_2q(k, swap_m);
-        }
-        self.apply_adjacent_2q(lo, eff_u);
-        for k in lo + 1..hi {
-            self.apply_adjacent_2q(k, swap_m);
+        if hi > lo + 1 {
+            let (_, _, swap_m) = gate_2q_matrix(Op::Swap(0, 1)).unwrap();
+            // Meet in the middle to minimize total bond swaps.
+            let mid = (lo + hi) / 2;
+            for k in lo..mid {
+                self.swap_physical(k, swap_m);
+            }
+            for k in (mid + 1..hi).rev() {
+                self.swap_physical(k, swap_m);
+            }
+            self.apply_adjacent_2q(mid, eff_u);
+        } else {
+            self.apply_adjacent_2q(lo, eff_u);
         }
     }
 
-    /// Exact Pauli expectation `<psi | P | psi>` via transfer matrix contraction.
-    pub(crate) fn expectation_pauli(&self, p: &PauliBits) -> f64 {
-        let mut env = DMatrix::from_element(1, 1, C64::new(1.0, 0.0));
-        let mut norm_env = DMatrix::from_element(1, 1, C64::new(1.0, 0.0));
-        for (q, site) in self.sites.iter().enumerate() {
-            let (px, pz) = p.get(q);
-            let op_m: [[C64; 2]; 2] = match (px, pz) {
-                (false, false) => [
-                    [C64::new(1.0, 0.0), C64::new(0.0, 0.0)],
-                    [C64::new(0.0, 0.0), C64::new(1.0, 0.0)],
-                ],
-                (true, false) => [
-                    [C64::new(0.0, 0.0), C64::new(1.0, 0.0)],
-                    [C64::new(1.0, 0.0), C64::new(0.0, 0.0)],
-                ],
-                (false, true) => [
-                    [C64::new(1.0, 0.0), C64::new(0.0, 0.0)],
-                    [C64::new(0.0, 0.0), C64::new(-1.0, 0.0)],
-                ],
-                (true, true) => [
-                    [C64::new(0.0, 0.0), C64::new(0.0, -1.0)],
-                    [C64::new(0.0, 1.0), C64::new(0.0, 0.0)],
-                ],
+    /// Bring the MPS into exact right-canonical form via Householder QR from right to left
+    /// and normalize site 0. Afterwards every site `q >= 1` satisfies
+    /// `sum_s B_q[s] B_q[s]^dagger = I`, so sampling uses `O(chi)` norm checks (`v.norm_squared()`)
+    /// and local Pauli expectations truncate at `last_active_site`.
+    pub(crate) fn right_canonicalize(&mut self) {
+        let n = self.sites.len();
+        for q in (1..n).rev() {
+            let chi_l = self.sites[q].chi_l;
+            let chi_r = self.sites[q].chi_r;
+            let mut mh = DMatrix::<C64>::zeros(2 * chi_r, chi_l);
+            for r in 0..chi_l {
+                for c in 0..chi_r {
+                    mh[(c, r)] = self.sites[q].data[0][(r, c)].conj();
+                    mh[(chi_r + c, r)] = self.sites[q].data[1][(r, c)].conj();
+                }
+            }
+            let qr = mh.qr();
+            let q_mat = qr.q();
+            let r_mat = qr.r();
+            let keep = q_mat.ncols().min(self.max_bond).max(1);
+            let rh = r_mat.rows(0, keep).adjoint();
+            let mut r0 = DMatrix::<C64>::zeros(keep, chi_r);
+            let mut r1 = DMatrix::<C64>::zeros(keep, chi_r);
+            for k in 0..keep {
+                for c in 0..chi_r {
+                    r0[(k, c)] = q_mat[(c, k)].conj();
+                    r1[(k, c)] = q_mat[(chi_r + c, k)].conj();
+                }
+            }
+            self.sites[q] = Site {
+                chi_l: keep,
+                chi_r,
+                data: [r0, r1],
             };
+            let p0 = &self.sites[q - 1].data[0] * &rh;
+            let p1 = &self.sites[q - 1].data[1] * &rh;
+            self.sites[q - 1].chi_r = keep;
+            self.sites[q - 1].data = [p0, p1];
+        }
+        let nrm0 =
+            (self.sites[0].data[0].norm_squared() + self.sites[0].data[1].norm_squared()).sqrt();
+        if nrm0 > 1e-15 {
+            self.sites[0].data[0] /= C64::new(nrm0, 0.0);
+            self.sites[0].data[1] /= C64::new(nrm0, 0.0);
+        }
+    }
+
+    /// Evaluate `<psi | P | psi>` on a right-canonical normalized MPS, stopping at the
+    /// rightmost active physical site (all trailing sites contract to `I`!).
+    fn expectation_pauli_rc(&self, p: &PauliBits) -> f64 {
+        let mut last_active = None;
+        for site_idx in (0..self.sites.len()).rev() {
+            let (px, pz) = p.get(self.s2q[site_idx]);
+            if px || pz {
+                last_active = Some(site_idx);
+                break;
+            }
+        }
+        let Some(end) = last_active else {
+            return 1.0;
+        };
+        let mut env = DMatrix::from_element(1, 1, C64::new(1.0, 0.0));
+        for site_idx in 0..=end {
+            let site = &self.sites[site_idx];
+            let (px, pz) = p.get(self.s2q[site_idx]);
             let mut next_env = DMatrix::<C64>::zeros(site.chi_r, site.chi_r);
-            let mut next_norm = DMatrix::<C64>::zeros(site.chi_r, site.chi_r);
-            for s_bra in 0..2 {
-                let bra_adj = site.data[s_bra].adjoint();
-                next_norm += &bra_adj * &norm_env * &site.data[s_bra];
-                for s_ket in 0..2 {
-                    let c = op_m[s_bra][s_ket];
-                    if c.norm_sqr() > 0.0 {
-                        next_env += (&bra_adj * &env * &site.data[s_ket]) * c;
-                    }
+            match (px, pz) {
+                (false, false) => {
+                    next_env += site.data[0].adjoint() * &env * &site.data[0];
+                    next_env += site.data[1].adjoint() * &env * &site.data[1];
+                }
+                (false, true) => {
+                    next_env += site.data[0].adjoint() * &env * &site.data[0];
+                    next_env -= site.data[1].adjoint() * &env * &site.data[1];
+                }
+                (true, false) => {
+                    next_env += site.data[0].adjoint() * &env * &site.data[1];
+                    next_env += site.data[1].adjoint() * &env * &site.data[0];
+                }
+                (true, true) => {
+                    next_env +=
+                        (site.data[0].adjoint() * &env * &site.data[1]) * C64::new(0.0, -1.0);
+                    next_env +=
+                        (site.data[1].adjoint() * &env * &site.data[0]) * C64::new(0.0, 1.0);
                 }
             }
             env = next_env;
-            norm_env = next_norm;
         }
-        let denom = norm_env[(0, 0)].re;
-        if denom > 1e-15 {
-            env[(0, 0)].re / denom
-        } else {
-            0.0
+        // Remaining sites `end+1..n` are right-canonical, so their right environment is `I`: trace(env)!
+        let mut tr = 0.0;
+        for k in 0..env.nrows() {
+            tr += env[(k, k)].re;
         }
+        tr
     }
 
-    /// Exact conditional left-to-right Z-basis Born sampling of the MPS.
-    fn sample_shots(&self, shots: usize, seed: u64) -> BTreeMap<String, usize> {
+    /// Evaluate a sum of Pauli observables after right-canonicalizing once.
+    pub(crate) fn expectation_sum(&mut self, terms: &[(f64, PauliBits)]) -> f64 {
+        self.right_canonicalize();
+        terms
+            .iter()
+            .map(|(c, p)| c * self.expectation_pauli_rc(p))
+            .sum()
+    }
+
+    /// Exact conditional left-to-right Z-basis Born sampling on a right-canonical MPS
+    /// (`O(chi)` per site per shot since every right environment is `I`!).
+    fn sample_shots_rc(&self, shots: usize, seed: u64) -> BTreeMap<String, usize> {
         let n = self.sites.len();
-        // Precompute right overlap environments R[q] = contraction of sites q+1..n.
-        let mut right: Vec<DMatrix<C64>> = vec![DMatrix::zeros(1, 1); n];
-        let mut env = DMatrix::from_element(1, 1, C64::new(1.0, 0.0));
-        for q in (0..n).rev() {
-            right[q] = env.clone();
-            let s = &self.sites[q];
-            env = &s.data[0] * &right[q] * s.data[0].adjoint()
-                + &s.data[1] * &right[q] * s.data[1].adjoint();
-        }
         let mut rng = Pcg::new(seed);
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut logical_bits = vec![b'0'; n];
         for _ in 0..shots {
             let mut left = DMatrix::from_element(1, 1, C64::new(1.0, 0.0));
-            let mut bits = String::with_capacity(n);
-            for q in 0..n {
-                let s = &self.sites[q];
+            for site_idx in 0..n {
+                let s = &self.sites[site_idx];
                 let v0 = &left * &s.data[0];
                 let v1 = &left * &s.data[1];
-                let p0 = (&v0 * &right[q] * v0.adjoint())[(0, 0)].re.max(0.0);
-                let p1 = (&v1 * &right[q] * v1.adjoint())[(0, 0)].re.max(0.0);
+                let p0 = v0.norm_squared();
+                let p1 = v1.norm_squared();
                 let tot = p0 + p1;
+                let logical_q = self.s2q[site_idx];
                 if tot > 0.0 && rng.uniform() * tot < p0 {
-                    bits.push('0');
+                    logical_bits[logical_q] = b'0';
                     left = v0 / C64::new(p0.sqrt().max(1e-15), 0.0);
                 } else {
-                    bits.push('1');
+                    logical_bits[logical_q] = b'1';
                     left = v1 / C64::new(p1.sqrt().max(1e-15), 0.0);
                 }
             }
-            *counts.entry(bits).or_insert(0) += 1;
+            let s = std::str::from_utf8(&logical_bits).unwrap();
+            if let Some(cnt) = counts.get_mut(s) {
+                *cnt += 1;
+            } else {
+                counts.insert(s.to_owned(), 1);
+            }
         }
         counts
     }
@@ -1645,14 +2366,14 @@ fn run_mps(
             mps.apply_2q(a, b, u);
         }
     }
+    mps.right_canonicalize();
     let expectation = obs.map(|terms| {
         terms
             .iter()
-            .map(|(c, p)| c * mps.expectation_pauli(p))
+            .map(|(c, p)| c * mps.expectation_pauli_rc(p))
             .sum::<f64>()
     });
-    let counts = mps.sample_shots(shots, seed);
-    // For a normalized observable O with L1 weight W, |<O> - <O_tilde>| <= 2 * W * sqrt(discarded_weight).
+    let counts = mps.sample_shots_rc(shots, seed);
     let l1_obs = obs
         .map(|t| t.iter().map(|(c, _)| c.abs()).sum::<f64>())
         .unwrap_or(1.0);
@@ -1741,7 +2462,6 @@ mod tests {
 
     #[test]
     fn four_backends_agree_on_bell_and_non_clifford() {
-        // 3-qubit GHZ state (Clifford -> stabilizer, statevector, pauli, mps all agree!)
         let ghz = "OPENQASM 2.0;\nqreg q[3];\nh q[0];\ncx q[0], q[1];\ncx q[1], q[2];\n";
         let obs = vec![
             PauliTerm {
@@ -1761,6 +2481,13 @@ mod tests {
             let e = out["expectation"].as_f64().unwrap();
             assert!((e - 1.5).abs() < 1e-10, "method {m}: got {e}");
         }
+
+        // Verify stabilizer canonical sampling support on X0 |GHZ> = (|100> + |011>)/sqrt(2).
+        let xghz = "OPENQASM 2.0;\nqreg q[3];\nh q[0];\ncx q[0], q[1];\ncx q[1], q[2];\nx q[0];\n";
+        let out_x = solve(xghz, None, 200, 11, "stabilizer", 1e-6, 1024, 16).unwrap();
+        let counts = out_x["counts"].as_object().unwrap();
+        assert_eq!(counts.len(), 2);
+        assert!(counts.contains_key("100") && counts.contains_key("011"));
 
         // Non-Clifford 5-qubit QAOA-like circuit: statevector, pauli (exact), and mps agree!
         let qaoa = "\
@@ -1801,7 +2528,6 @@ cx q[0], q[2];
 
     #[test]
     fn large_100_qubit_clifford_and_pauli_propagation() {
-        // 100-qubit GHZ Clifford circuit -> instant exact stabilizer!
         let mut qasm = String::from("OPENQASM 2.0;\nqreg q[100];\nh q[0];\n");
         for i in 0..99 {
             qasm.push_str(&format!("cx q[{i}], q[{}];\n", i + 1));
@@ -1814,7 +2540,6 @@ cx q[0], q[2];
         assert_eq!(out["method"], "stabilizer");
         assert!((out["expectation"].as_f64().unwrap() - 1.0).abs() < 1e-12);
 
-        // 50-qubit shallow kicked Ising circuit -> auto routes to Sparse Pauli Propagation with certified error bound!
         let mut q50 = String::from("OPENQASM 2.0;\nqreg q[50];\n");
         for i in 0..50 {
             q50.push_str(&format!("rx(0.3) q[{i}];\n"));

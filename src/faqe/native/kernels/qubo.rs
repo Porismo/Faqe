@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Allocation-free QUBO / PUBO dual ceiling and local-search moves. See
-//! docs/algorithms/qubo.md.
+//! Allocation-free QUBO / PUBO dual ceiling, Hammer-Rudeanu first-order persistency,
+//! and local-search moves. See docs/algorithms/qubo.md.
 
 /// Exact maximum of `weight * prod(u_i) - sum(duals[i] * u_i)` over all binary `u` in `{0, 1}^k`.
 ///
@@ -37,6 +37,29 @@ pub fn hyperedge_ceiling(weight: i128, duals: &[i128]) -> i128 {
         all_ones
     } else {
         not_all_ones
+    }
+}
+
+/// Hammer-Rudeanu (1968) exact first-order discrete derivative persistency test for
+/// maximizing a pseudo-Boolean function.
+///
+/// Given a variable's linear coefficient `linear`, the sum `pos_incident >= 0` of all
+/// positive weights of higher-degree terms containing the variable, and the sum
+/// `neg_incident <= 0` of all negative weights of terms containing the variable:
+/// - Returns `1` if setting `x = 1` never decreases the objective for any assignment to
+///   the remaining variables (and strictly improves it for at least one).
+/// - Returns `0` if setting `x = 0` never decreases the objective for any assignment to
+///   the remaining variables.
+/// - Returns `2` if neither polarity dominates uniformly.
+pub fn linear_persist(linear: i128, pos_incident: i128, neg_incident: i128) -> u8 {
+    let min_gain = linear + neg_incident;
+    let max_gain = linear + pos_incident;
+    if min_gain >= 0 && max_gain > 0 {
+        1
+    } else if max_gain <= 0 {
+        0
+    } else {
+        2
     }
 }
 

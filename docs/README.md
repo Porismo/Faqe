@@ -14,6 +14,7 @@ Everything about FAQE beyond the [README](../README.md), one page per purpose.
 - [Methods](methods.md): how each comparison is computed.
 - [Algorithms](algorithms/): inputs, guarantees and evidence for each solver.
 - [Adding algorithms](adding-algorithms.md): the standard every solver meets.
+- [Performance rubric](performance-rubric.md): ten reusable structural principles permeating every solver.
 
 ## Results
 

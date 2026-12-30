@@ -1,10 +1,10 @@
-//! Zero-friction intake for standard scientific and optimization file formats:
+//! Zero-friction streaming intake for standard scientific and optimization file formats:
 //! `.json`, `.gph`/`.rudy`, `.col`, `.mtx`, `.qubo`, `.opb`, `.lp`, `.cnf`, `.wcnf`,
 //! `.fcidump`/`.dmp`, and `.qasm`.
 use crate::{chemistry, circuit_engine};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -69,53 +69,53 @@ fn parse_rudy(text: &str) -> Result<Value> {
         (1..=4096).contains(&n) && m <= 100_000,
         "graph dimensions out of range"
     );
-    let mut edges = Vec::with_capacity(m);
+    let mut edges: Vec<(usize, usize, f64)> = Vec::with_capacity(m);
     for line in lines {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        ensure!(
-            parts.len() == 2 || parts.len() == 3,
-            "invalid edge line '{line}'"
-        );
-        let u: usize = parts[0].parse()?;
-        let v: usize = parts[1].parse()?;
-        let w: f64 = if parts.len() == 3 {
-            parts[2].parse()?
-        } else {
-            1.0
+        let mut it = line.split_whitespace();
+        let u: usize = it.next().context("invalid edge line")?.parse()?;
+        let v: usize = it.next().context("invalid edge line")?.parse()?;
+        let w: f64 = match it.next() {
+            Some(tok) => tok.parse()?,
+            None => 1.0,
         };
+        ensure!(it.next().is_none(), "invalid edge line '{line}'");
         ensure!(
             u >= 1 && u <= n && v >= 1 && v <= n && u != v,
             "invalid 1-indexed edge"
         );
-        edges.push(json!([u - 1, v - 1, w]));
+        edges.push((u - 1, v - 1, w));
     }
     Ok(json!({"task": "maxcut", "n": n, "edges": edges}))
 }
 
 fn parse_dimacs_graph(text: &str) -> Result<Value> {
     let mut n = None;
-    let mut edges = Vec::new();
+    let mut edges: Vec<(usize, usize)> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('c') {
             continue;
         }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts[0] == "p" {
-            ensure!(parts.len() >= 4, "invalid DIMACS graph header");
-            let parsed_n: usize = parts[2].parse()?;
-            ensure!((1..=4096).contains(&parsed_n), "graph n out of range");
-            n = Some(parsed_n);
-        } else if parts[0] == "e" {
-            let n_val = n.context("edge before DIMACS header")?;
-            ensure!(parts.len() >= 3, "invalid DIMACS edge line");
-            let u: usize = parts[1].parse()?;
-            let v: usize = parts[2].parse()?;
-            ensure!(
-                u >= 1 && u <= n_val && v >= 1 && v <= n_val && u != v,
-                "invalid edge"
-            );
-            edges.push(json!([u - 1, v - 1]));
+        let mut it = line.split_whitespace();
+        match it.next() {
+            Some("p") => {
+                let _kind = it.next().context("invalid DIMACS graph header")?;
+                let parsed_n: usize = it.next().context("invalid DIMACS graph header")?.parse()?;
+                let _m = it.next().context("invalid DIMACS graph header")?;
+                ensure!((1..=4096).contains(&parsed_n), "graph n out of range");
+                n = Some(parsed_n);
+            }
+            Some("e") => {
+                let n_val = n.context("edge before DIMACS header")?;
+                let u: usize = it.next().context("invalid DIMACS edge line")?.parse()?;
+                let v: usize = it.next().context("invalid DIMACS edge line")?.parse()?;
+                ensure!(
+                    u >= 1 && u <= n_val && v >= 1 && v <= n_val && u != v,
+                    "invalid edge"
+                );
+                edges.push((u - 1, v - 1));
+            }
+            _ => {}
         }
     }
     let n = n.context("missing DIMACS 'p edge n m' header")?;
@@ -134,42 +134,41 @@ fn parse_matrix_market(text: &str) -> Result<Value> {
     let dim_line = data_lines
         .next()
         .context("missing Matrix Market dimensions")?;
-    let dims: Vec<usize> = dim_line
-        .split_whitespace()
-        .map(str::parse::<usize>)
-        .collect::<Result<_, _>>()?;
+    let mut dit = dim_line.split_whitespace();
+    let d0: usize = dit.next().context("missing Matrix Market rows")?.parse()?;
+    let d1: usize = dit.next().context("missing Matrix Market cols")?.parse()?;
+    let d2: usize = dit.next().context("missing Matrix Market nnz")?.parse()?;
+    ensure!(dit.next().is_none() && d0 == d1, "expected square matrix");
+    let n = d0;
     ensure!(
-        dims.len() == 3 && dims[0] == dims[1],
-        "expected square matrix"
-    );
-    let n = dims[0];
-    ensure!(
-        (1..=4096).contains(&n) && dims[2] <= 100_000,
+        (1..=4096).contains(&n) && d2 <= 100_000,
         "matrix size out of range"
     );
 
-    let mut linear = Vec::new();
-    let mut quad = Vec::new();
-    let mut pairs = Vec::new();
+    let mut linear: Vec<(usize, f64)> = Vec::new();
+    let mut quad: Vec<(usize, usize, f64)> = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
     for line in data_lines {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        ensure!(parts.len() >= 2, "invalid Matrix Market entry");
-        let i: usize = parts[0].parse()?;
-        let j: usize = parts[1].parse()?;
+        let mut it = line.split_whitespace();
+        let i: usize = it.next().context("invalid Matrix Market entry")?.parse()?;
+        let j: usize = it.next().context("invalid Matrix Market entry")?.parse()?;
         ensure!(
             i >= 1 && i <= n && j >= 1 && j <= n,
             "matrix index out of range"
         );
         if is_pattern {
             if i != j {
-                pairs.push(json!([i - 1, j - 1]));
+                pairs.push((i - 1, j - 1));
             }
         } else {
-            let w: f64 = parts.get(2).copied().unwrap_or("1.0").parse()?;
+            let w: f64 = match it.next() {
+                Some(tok) => tok.parse()?,
+                None => 1.0,
+            };
             if i == j {
-                linear.push(json!([i - 1, w]));
+                linear.push((i - 1, w));
             } else {
-                quad.push(json!([i - 1, j - 1, w]));
+                quad.push((i - 1, j - 1, w));
             }
         }
     }
@@ -184,20 +183,23 @@ fn parse_matrix_market(text: &str) -> Result<Value> {
 
 fn parse_qubo_file(text: &str) -> Result<Value> {
     let mut n = None;
-    let mut linear = Vec::new();
-    let mut quad = Vec::new();
+    let mut linear: Vec<(usize, f64)> = Vec::new();
+    let mut quad: Vec<(usize, usize, f64)> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('c') || line.starts_with('#') {
             continue;
         }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts[0] == "p" {
-            ensure!(
-                parts.len() >= 6 && parts[1] == "qubo",
-                "invalid p qubo header"
-            );
-            let nodes: usize = parts[3].parse()?;
+        let mut it = line.split_whitespace();
+        let first = it.next().unwrap();
+        if first == "p" {
+            let kind = it.next().context("invalid p qubo header")?;
+            let _topo = it.next().context("invalid p qubo header")?;
+            let nodes_s = it.next().context("invalid p qubo header")?;
+            let _lin = it.next().context("invalid p qubo header")?;
+            let _quad = it.next().context("invalid p qubo header")?;
+            ensure!(kind == "qubo", "invalid p qubo header");
+            let nodes: usize = nodes_s.parse()?;
             ensure!(
                 (1..=4096).contains(&nodes),
                 "QUBO variable count out of range"
@@ -206,18 +208,18 @@ fn parse_qubo_file(text: &str) -> Result<Value> {
             continue;
         }
         let n_val = n.context("QUBO entry before 'p qubo' header")?;
-        ensure!(parts.len() == 3, "invalid QUBO entry '{line}'");
-        let i: usize = parts[0].parse()?;
-        let j: usize = parts[1].parse()?;
-        let w: f64 = parts[2].parse()?;
+        let i: usize = first.parse()?;
+        let j: usize = it.next().context("invalid QUBO entry")?.parse()?;
+        let w: f64 = it.next().context("invalid QUBO entry")?.parse()?;
+        ensure!(it.next().is_none(), "invalid QUBO entry '{line}'");
         ensure!(
             i < n_val && j < n_val && w.is_finite(),
             "invalid QUBO entry"
         );
         if i == j {
-            linear.push(json!([i, w]));
+            linear.push((i, w));
         } else {
-            quad.push(json!([i, j, w]));
+            quad.push((i, j, w));
         }
     }
     let n = n.context("missing 'p qubo' header")?;
@@ -237,12 +239,12 @@ fn parse_dimacs_cnf(text: &str) -> Result<Value> {
             continue;
         }
         if line.starts_with('p') {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            ensure!(
-                parts.len() >= 4 && parts[1] == "cnf",
-                "invalid DIMACS CNF header"
-            );
-            let parsed_n: usize = parts[2].parse()?;
+            let mut it = line.split_whitespace();
+            let _p = it.next();
+            let kind = it.next().context("invalid DIMACS CNF header")?;
+            let parsed_n: usize = it.next().context("invalid DIMACS CNF header")?.parse()?;
+            let _m = it.next().context("invalid DIMACS CNF header")?;
+            ensure!(kind == "cnf", "invalid DIMACS CNF header");
             ensure!(
                 (1..=4096).contains(&parsed_n),
                 "CNF variable count out of range"
@@ -272,7 +274,7 @@ fn parse_dimacs_wcnf(text: &str) -> Result<Value> {
     let mut n = 0usize;
     let mut top: Option<u64> = None;
     let mut hard: Vec<Vec<i32>> = Vec::new();
-    let mut soft: Vec<Value> = Vec::new();
+    let mut soft: Vec<(Vec<i32>, u64)> = Vec::new();
 
     for line in text.lines() {
         let line = line.trim();
@@ -280,14 +282,15 @@ fn parse_dimacs_wcnf(text: &str) -> Result<Value> {
             continue;
         }
         if line.starts_with('p') {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            ensure!(
-                parts.len() >= 4 && parts[1] == "wcnf",
-                "invalid WCNF header"
-            );
-            n = parts[2].parse()?;
-            if parts.len() >= 5 {
-                top = Some(parts[4].parse()?);
+            let mut it = line.split_whitespace();
+            let _p = it.next();
+            let kind = it.next().context("invalid WCNF header")?;
+            let n_tok = it.next().context("invalid WCNF header")?;
+            let _m = it.next().context("invalid WCNF header")?;
+            ensure!(kind == "wcnf", "invalid WCNF header");
+            n = n_tok.parse()?;
+            if let Some(t_tok) = it.next() {
+                top = Some(t_tok.parse()?);
             }
             continue;
         }
@@ -309,7 +312,7 @@ fn parse_dimacs_wcnf(text: &str) -> Result<Value> {
             if top.is_some_and(|t| w >= t) {
                 hard.push(lits);
             } else {
-                soft.push(json!([lits, w]));
+                soft.push((lits, w));
             }
         }
     }
@@ -347,17 +350,12 @@ fn parse_opb(text: &str) -> Result<Value> {
             } else {
                 "max"
             };
-            let toks: Vec<&str> = rest.split_whitespace().collect();
-            let mut i = 0;
-            while i < toks.len() {
-                let c: i64 = toks[i].parse()?;
-                let v = parse_var(
-                    toks.get(i + 1)
-                        .context("missing variable in OPB objective")?,
-                )?;
+            let mut it = rest.split_whitespace();
+            while let Some(c_tok) = it.next() {
+                let c: i64 = c_tok.parse()?;
+                let v = parse_var(it.next().context("missing variable in OPB objective")?)?;
                 n = n.max(v + 1);
                 obj_terms.push((v, c));
-                i += 2;
             }
             continue;
         }
@@ -370,20 +368,14 @@ fn parse_opb(text: &str) -> Result<Value> {
         } else {
             bail!("missing relational operator in OPB constraint '{line}'");
         };
-        let lhs_toks: Vec<&str> = body[..op_pos].split_whitespace().collect();
+        let mut it = body[..op_pos].split_whitespace();
         let rhs: i64 = body[op_pos + op_len..].trim().parse()?;
-        let mut coeffs = Vec::new();
-        let mut i = 0;
-        while i < lhs_toks.len() {
-            let a: i64 = lhs_toks[i].parse()?;
-            let v = parse_var(
-                lhs_toks
-                    .get(i + 1)
-                    .context("missing variable in OPB constraint")?,
-            )?;
+        let mut coeffs: Vec<(usize, i64)> = Vec::new();
+        while let Some(a_tok) = it.next() {
+            let a: i64 = a_tok.parse()?;
+            let v = parse_var(it.next().context("missing variable in OPB constraint")?)?;
             n = n.max(v + 1);
-            coeffs.push(json!([v, a]));
-            i += 2;
+            coeffs.push((v, a));
         }
         constraints.push(json!({"coeffs": coeffs, "op": op_str, "rhs": rhs}));
     }
@@ -405,36 +397,46 @@ fn parse_opb(text: &str) -> Result<Value> {
     }))
 }
 
-fn parse_lp_linear_expr(
-    expr: &str,
-    vars: &mut BTreeMap<String, usize>,
+fn parse_lp_linear_expr<'a>(
+    expr: &'a str,
+    vars: &mut HashMap<&'a str, usize>,
 ) -> Result<Vec<(usize, i64)>> {
-    // Normalize `+` and `-` with surrounding spaces so tokenization is simple and exact.
-    let mut spaced = String::with_capacity(expr.len() * 2);
-    for ch in expr.chars() {
-        if ch == '+' || ch == '-' {
-            spaced.push(' ');
-            spaced.push(ch);
-            spaced.push(' ');
-        } else {
-            spaced.push(ch);
-        }
-    }
-    let toks: Vec<&str> = spaced.split_whitespace().collect();
+    let bytes = expr.as_bytes();
     let mut out = Vec::new();
     let mut sign = 1i64;
     let mut coeff: Option<i64> = None;
-    for tok in toks {
-        if tok == "+" {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'+' {
             sign = 1;
-        } else if tok == "-" {
+            i += 1;
+            continue;
+        }
+        if b == b'-' {
             sign = -1;
-        } else if let Ok(v) = tok.parse::<i64>() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'+'
+            && bytes[i] != b'-'
+        {
+            i += 1;
+        }
+        let tok = &expr[start..i];
+        if let Ok(v) = tok.parse::<i64>() {
             coeff = Some(v);
         } else {
             let c = sign * coeff.unwrap_or(1);
             let next_id = vars.len();
-            let id = *vars.entry(tok.to_owned()).or_insert(next_id);
+            let id = *vars.entry(tok).or_insert(next_id);
             out.push((id, c));
             sign = 1;
             coeff = None;
@@ -452,36 +454,39 @@ fn parse_lp(text: &str) -> Result<Value> {
     }
     let mut sec = Section::None;
     let mut sense = "min";
-    let mut vars: BTreeMap<String, usize> = BTreeMap::new();
-    let mut obj_buf = String::new();
-    let mut con_lines: Vec<String> = Vec::new();
+    let mut vars: HashMap<&str, usize> = HashMap::new();
+    let mut obj_slices: Vec<&str> = Vec::new();
+    let mut con_lines: Vec<&str> = Vec::new();
 
     for raw in text.lines() {
         let line = raw.split('\\').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
-        let low = line.to_ascii_lowercase();
-        if low == "minimize" || low == "min" {
+        if line.eq_ignore_ascii_case("minimize") || line.eq_ignore_ascii_case("min") {
             sense = "min";
             sec = Section::Obj;
             continue;
         }
-        if low == "maximize" || low == "max" {
+        if line.eq_ignore_ascii_case("maximize") || line.eq_ignore_ascii_case("max") {
             sense = "max";
             sec = Section::Obj;
             continue;
         }
-        if low == "subject to" || low == "st" || low == "s.t." || low == "such that" {
+        if line.eq_ignore_ascii_case("subject to")
+            || line.eq_ignore_ascii_case("st")
+            || line.eq_ignore_ascii_case("s.t.")
+            || line.eq_ignore_ascii_case("such that")
+        {
             sec = Section::Constraints;
             continue;
         }
-        if low == "binary"
-            || low == "binaries"
-            || low == "bin"
-            || low == "bounds"
-            || low == "generals"
-            || low == "end"
+        if line.eq_ignore_ascii_case("binary")
+            || line.eq_ignore_ascii_case("binaries")
+            || line.eq_ignore_ascii_case("bin")
+            || line.eq_ignore_ascii_case("bounds")
+            || line.eq_ignore_ascii_case("generals")
+            || line.eq_ignore_ascii_case("end")
         {
             sec = Section::Ignore;
             continue;
@@ -489,21 +494,23 @@ fn parse_lp(text: &str) -> Result<Value> {
         match sec {
             Section::Obj => {
                 let body = line.split_once(':').map(|(_, r)| r).unwrap_or(line);
-                obj_buf.push(' ');
-                obj_buf.push_str(body);
+                obj_slices.push(body);
             }
             Section::Constraints => {
                 let body = line.split_once(':').map(|(_, r)| r).unwrap_or(line).trim();
                 if !body.is_empty() {
-                    con_lines.push(body.to_owned());
+                    con_lines.push(body);
                 }
             }
             Section::None | Section::Ignore => {}
         }
     }
 
-    let obj_terms = parse_lp_linear_expr(&obj_buf, &mut vars)?;
-    let mut constraints = Vec::new();
+    let mut obj_terms = Vec::new();
+    for s in obj_slices {
+        obj_terms.extend(parse_lp_linear_expr(s, &mut vars)?);
+    }
+    let mut constraints = Vec::with_capacity(con_lines.len());
     for line in con_lines {
         let (op_str, pos, len) = if let Some(p) = line.find("<=") {
             ("<=", p, 2)
@@ -517,7 +524,7 @@ fn parse_lp(text: &str) -> Result<Value> {
         let coeffs = parse_lp_linear_expr(&line[..pos], &mut vars)?;
         let rhs: i64 = line[pos + len..].trim().parse()?;
         constraints.push(json!({
-            "coeffs": coeffs.into_iter().map(|(v, a)| json!([v, a])).collect::<Vec<_>>(),
+            "coeffs": coeffs,
             "op": op_str,
             "rhs": rhs,
         }));

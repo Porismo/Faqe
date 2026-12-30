@@ -5,7 +5,7 @@
 mod kernel;
 #[cfg(kani)]
 use kernel::flip;
-use kernel::{hyperedge_ceiling, merge, retreat, Link};
+use kernel::{hyperedge_ceiling, linear_persist, merge, retreat, Link};
 
 fn direct_ceiling<const K: usize>(weight: i128, duals: [i128; K]) -> i128 {
     let mut best = i128::MIN;
@@ -78,6 +78,39 @@ fn ceiling_exact_up_to_four() {
 #[cfg(kani)]
 #[kani::proof]
 #[kani::unwind(6)]
+fn linear_persist_sound() {
+    let small = || (kani::any::<u8>() & 7) as i128 - 4;
+    let lin = small();
+    let w = [small(), small(), small()];
+    let mut pos = 0i128;
+    let mut neg = 0i128;
+    for &wi in &w {
+        if wi > 0 {
+            pos += wi;
+        } else {
+            neg += wi;
+        }
+    }
+    let fix = linear_persist(lin, pos, neg);
+    assert!(fix <= 2);
+    // Check dominance over arbitrary binary neighbors (y0, y1, y2).
+    let y0 = kani::any::<bool>();
+    let y1 = kani::any::<bool>();
+    let y2 = kani::any::<bool>();
+    let gain_1 = lin
+        + if y0 { w[0] } else { 0 }
+        + if y1 { w[1] } else { 0 }
+        + if y2 { w[2] } else { 0 };
+    if fix == 1 {
+        assert!(gain_1 >= 0);
+    } else if fix == 0 {
+        assert!(gain_1 <= 0);
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
 fn qubo_flip_exact() {
     let small = || (kani::any::<u8>() & 15) as i64 - 8;
     let linear: [i64; 4] = [small(), small(), small(), small()];
@@ -143,6 +176,26 @@ fn oracle() {
             direct_ceiling(w, [a[0], a[1], a[2], a[3]])
         );
         assert_eq!(hyperedge_ceiling(w, &a), direct_ceiling(w, a));
+    }
+    for _ in 0..2000 {
+        let lin = (draw(21) as i128) - 10;
+        let ws: [i128; 4] = core::array::from_fn(|_| (draw(13) as i128) - 6);
+        let pos: i128 = ws.iter().copied().filter(|&x| x > 0).sum();
+        let neg: i128 = ws.iter().copied().filter(|&x| x < 0).sum();
+        let fix = linear_persist(lin, pos, neg);
+        for mask in 0usize..16 {
+            let mut gain = lin;
+            for (i, &w) in ws.iter().enumerate() {
+                if (mask >> i) & 1 == 1 {
+                    gain += w;
+                }
+            }
+            if fix == 1 {
+                assert!(gain >= 0);
+            } else if fix == 0 {
+                assert!(gain <= 0);
+            }
+        }
     }
     const N: usize = 8;
     for case in 0..500 {

@@ -1,13 +1,16 @@
-//! Universal QUBO / Ising / higher-order PUBO solver with exact treewidth elimination,
-//! simulated annealing with component merging, and certified dual-decomposition bounds.
-//! See docs/algorithms/qubo.md.
+//! Universal QUBO / Ising / higher-order PUBO solver with Tarjan connected-component
+//! decomposition, Hammer-Hansen-Simeone (1984) & Picard-Queyranne (1980) QPBO roof-duality
+//! max-flow and strong persistency, exact treewidth elimination, flat-CSR incremental
+//! simulated annealing with component merging, and certified dual bounds.
+//! See docs/algorithms/qubo.md and docs/performance-rubric.md.
 use super::{exact, Edge};
-use crate::kernels::qubo::{flip, hyperedge_ceiling, merge, Link};
+use crate::kernels::qubo::{flip, hyperedge_ceiling, linear_persist, merge, Link};
 use crate::lattice::engine::Rng;
 use anyhow::{ensure, Result};
 use num::{BigInt, Float, Zero};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::VecDeque;
 
 const MAX_VARS: usize = 4096;
 const MAX_TERMS: usize = 100_000;
@@ -31,6 +34,7 @@ pub(crate) struct Canonical {
     pub(crate) higher: Vec<Term>,
 }
 
+/// Sort-merge canonicalization with zero `BTreeMap` node allocations.
 pub(crate) fn canonicalize(
     n: usize,
     constant: f64,
@@ -55,8 +59,8 @@ pub(crate) fn canonicalize(
 
     let mut c0 = sign * constant;
     let mut lin = vec![0.0; n];
-    let mut quad_map: BTreeMap<(usize, usize), f64> = BTreeMap::new();
-    let mut higher_map: BTreeMap<Vec<usize>, f64> = BTreeMap::new();
+    let mut quad_raw: Vec<Edge> = Vec::with_capacity(quadratic.len());
+    let mut higher_raw: Vec<Term> = Vec::new();
 
     for &(i, w) in linear {
         ensure!(
@@ -73,8 +77,7 @@ pub(crate) fn canonicalize(
         if u == v {
             lin[u] += sign * w;
         } else {
-            let key = (u.min(v), u.max(v));
-            *quad_map.entry(key).or_insert(0.0) += sign * w;
+            quad_raw.push((u.min(v), u.max(v), sign * w));
         }
     }
     let mut incidences = linear.len() + 2 * quadratic.len();
@@ -91,17 +94,36 @@ pub(crate) fn canonicalize(
         match uniq.len() {
             0 => c0 += sign * w,
             1 => lin[uniq[0]] += sign * w,
-            2 => *quad_map.entry((uniq[0], uniq[1])).or_insert(0.0) += sign * w,
-            _ => *higher_map.entry(uniq).or_insert(0.0) += sign * w,
+            2 => quad_raw.push((uniq[0], uniq[1], sign * w)),
+            _ => higher_raw.push((uniq, sign * w)),
         }
     }
 
-    let quad: Vec<Edge> = quad_map
-        .into_iter()
-        .filter(|&(_, w)| w != 0.0)
-        .map(|((u, v), w)| (u, v, w))
-        .collect();
-    let higher: Vec<Term> = higher_map.into_iter().filter(|(_, w)| *w != 0.0).collect();
+    quad_raw.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut quad: Vec<Edge> = Vec::with_capacity(quad_raw.len());
+    for (u, v, w) in quad_raw {
+        if let Some(last) = quad.last_mut() {
+            if last.0 == u && last.1 == v {
+                last.2 += w;
+                continue;
+            }
+        }
+        quad.push((u, v, w));
+    }
+    quad.retain(|e| e.2 != 0.0);
+
+    higher_raw.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut higher: Vec<Term> = Vec::with_capacity(higher_raw.len());
+    for (vs, w) in higher_raw {
+        if let Some(last) = higher.last_mut() {
+            if last.0 == vs {
+                last.1 += w;
+                continue;
+            }
+        }
+        higher.push((vs, w));
+    }
+    higher.retain(|t| t.1 != 0.0);
 
     Ok(Canonical {
         n,
@@ -159,6 +181,408 @@ fn evaluate_canonical(c: &Canonical, x: &[u8]) -> f64 {
     sum
 }
 
+/// Partition `0..n` into connected components of the quadratic graph using flat CSR.
+fn connected_components(n: usize, quad: &[Edge]) -> Vec<Vec<usize>> {
+    let mut deg = vec![0usize; n];
+    for &(u, v, _) in quad {
+        deg[u] += 1;
+        deg[v] += 1;
+    }
+    let mut ptr = vec![0usize; n + 1];
+    for i in 0..n {
+        ptr[i + 1] = ptr[i] + deg[i];
+    }
+    let mut adj = vec![0usize; ptr[n]];
+    let mut cur = ptr[..n].to_vec();
+    for &(u, v, _) in quad {
+        adj[cur[u]] = v;
+        cur[u] += 1;
+        adj[cur[v]] = u;
+        cur[v] += 1;
+    }
+    let mut seen = vec![false; n];
+    let mut comps = Vec::new();
+    let mut stack = Vec::new();
+    for s in 0..n {
+        if seen[s] {
+            continue;
+        }
+        seen[s] = true;
+        stack.push(s);
+        let mut comp = Vec::new();
+        while let Some(u) = stack.pop() {
+            comp.push(u);
+            for &v in &adj[ptr[u]..ptr[u + 1]] {
+                if !seen[v] {
+                    seen[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        comp.sort_unstable();
+        comps.push(comp);
+    }
+    comps
+}
+
+/// Attempt exact component-by-component treewidth elimination on a pure QUBO.
+/// Returns a valid global elimination order for `proof.py` iff every component succeeds.
+fn solve_exact_decomposed(
+    n: usize,
+    linear: &[f64],
+    quad: &[Edge],
+    answer: &mut [u8],
+) -> Option<Vec<usize>> {
+    let comps = connected_components(n, quad);
+    if comps.len() == 1 {
+        // Every graph of treewidth <= 18 has at most 18*n edges; skip min-fill in O(1) if denser.
+        if quad.len() > 18 * n {
+            return None;
+        }
+        return exact::qubo(n, linear, quad, answer);
+    }
+    let mut local_id = vec![0usize; n];
+    let mut comp_of = vec![0usize; n];
+    for (ci, comp) in comps.iter().enumerate() {
+        for (li, &v) in comp.iter().enumerate() {
+            local_id[v] = li;
+            comp_of[v] = ci;
+        }
+    }
+    let mut comp_edges: Vec<Vec<Edge>> = vec![Vec::new(); comps.len()];
+    for &(u, v, w) in quad {
+        let ci = comp_of[u];
+        comp_edges[ci].push((local_id[u], local_id[v], w));
+    }
+    let mut global_order = Vec::with_capacity(n);
+    for (ci, comp) in comps.iter().enumerate() {
+        if comp.len() == 1 {
+            let v = comp[0];
+            answer[v] = u8::from(linear[v] > 0.0);
+            global_order.push(v);
+            continue;
+        }
+        let sub_lin: Vec<f64> = comp.iter().map(|&v| linear[v]).collect();
+        let mut sub_ans = vec![0u8; comp.len()];
+        let order = exact::qubo(comp.len(), &sub_lin, &comp_edges[ci], &mut sub_ans)?;
+        for (li, &v) in comp.iter().enumerate() {
+            answer[v] = sub_ans[li];
+        }
+        for li in order {
+            global_order.push(comp[li]);
+        }
+    }
+    Some(global_order)
+}
+
+// ============== HAMMER-HANSEN-SIMEONE (1984) QPBO ROOF-DUALITY MAX-FLOW ==============
+
+#[derive(Copy, Clone)]
+struct FlowEdge {
+    to: u32,
+    rev: u32,
+    cap: f64,
+    flow: f64,
+}
+
+struct Dinic {
+    adj: Vec<Vec<FlowEdge>>,
+    level: Vec<i32>,
+    iter: Vec<usize>,
+    queue: VecDeque<usize>,
+    eps: f64,
+}
+
+impl Dinic {
+    fn new(n: usize, eps: f64) -> Self {
+        Self {
+            adj: vec![Vec::new(); n],
+            level: vec![-1; n],
+            iter: vec![0; n],
+            queue: VecDeque::with_capacity(n),
+            eps,
+        }
+    }
+
+    fn add_edge(&mut self, from: usize, to: usize, cap: f64) -> (usize, usize) {
+        let fwd_idx = self.adj[from].len();
+        let rev_idx = self.adj[to].len();
+        self.adj[from].push(FlowEdge {
+            to: to as u32,
+            rev: rev_idx as u32,
+            cap,
+            flow: 0.0,
+        });
+        self.adj[to].push(FlowEdge {
+            to: from as u32,
+            rev: fwd_idx as u32,
+            cap: 0.0,
+            flow: 0.0,
+        });
+        (from, fwd_idx)
+    }
+
+    fn bfs(&mut self, s: usize, t: usize) -> bool {
+        self.level.fill(-1);
+        self.queue.clear();
+        self.level[s] = 0;
+        self.queue.push_back(s);
+        while let Some(u) = self.queue.pop_front() {
+            let lu = self.level[u] + 1;
+            for e in &self.adj[u] {
+                let v = e.to as usize;
+                if self.level[v] < 0 && e.cap - e.flow > self.eps {
+                    self.level[v] = lu;
+                    self.queue.push_back(v);
+                }
+            }
+        }
+        self.level[t] >= 0
+    }
+
+    fn dfs(&mut self, u: usize, t: usize, pushed: f64) -> f64 {
+        if u == t || pushed <= self.eps {
+            return pushed;
+        }
+        while self.iter[u] < self.adj[u].len() {
+            let idx = self.iter[u];
+            let (v, rev, rem) = {
+                let e = self.adj[u][idx];
+                (e.to as usize, e.rev as usize, e.cap - e.flow)
+            };
+            if rem > self.eps && self.level[v] == self.level[u] + 1 {
+                let tr = self.dfs(v, t, pushed.min(rem));
+                if tr > self.eps {
+                    self.adj[u][idx].flow += tr;
+                    self.adj[v][rev].flow -= tr;
+                    return tr;
+                }
+            }
+            self.iter[u] += 1;
+        }
+        self.level[u] = -1;
+        0.0
+    }
+
+    fn max_flow(&mut self, s: usize, t: usize) -> f64 {
+        let mut total = 0.0;
+        while self.bfs(s, t) {
+            self.iter.fill(0);
+            loop {
+                let pushed = self.dfs(s, t, f64::INFINITY);
+                if pushed <= self.eps {
+                    break;
+                }
+                total += pushed;
+            }
+        }
+        total
+    }
+
+    fn reachable_from_source(&self, s: usize) -> Vec<bool> {
+        let n = self.adj.len();
+        let mut vis = vec![false; n];
+        let mut q = VecDeque::new();
+        vis[s] = true;
+        q.push_back(s);
+        while let Some(u) = q.pop_front() {
+            for e in &self.adj[u] {
+                let v = e.to as usize;
+                if !vis[v] && e.cap - e.flow > self.eps {
+                    vis[v] = true;
+                    q.push_back(v);
+                }
+            }
+        }
+        vis
+    }
+
+    fn can_reach_sink(&self, t: usize) -> Vec<bool> {
+        let n = self.adj.len();
+        let mut vis = vec![false; n];
+        let mut q = VecDeque::new();
+        vis[t] = true;
+        q.push_back(t);
+        while let Some(v) = q.pop_front() {
+            for e in &self.adj[v] {
+                let u = e.to as usize;
+                let rev = e.rev as usize;
+                let fwd = self.adj[u][rev];
+                if !vis[u] && fwd.cap - fwd.flow > self.eps {
+                    vis[u] = true;
+                    q.push_back(u);
+                }
+            }
+        }
+        vis
+    }
+}
+
+/// Exact Hammer-Hansen-Simeone (1984) + Picard-Queyranne (1980) QPBO roof-duality solver
+/// on the `2n + 2` symmetric implication network.
+///
+/// Returns `(quad_dual_messages, strong_persistency, min_cut_primal)` where:
+/// - `quad_dual_messages` achieves the exact optimal roof-duality upper bound for `proof.py`.
+/// - `strong_persistency[i]` is `0` or `1` when variable `i` takes that value in every
+///   global optimum, and `2` when unfixed.
+fn qpbo_roof_dual(c: &Canonical) -> (Vec<[f64; 2]>, Vec<u8>, Vec<u8>) {
+    let n = c.n;
+    let m = c.quad.len();
+    if m == 0 {
+        let persist: Vec<u8> = c
+            .linear
+            .iter()
+            .map(|&l| {
+                if l > 0.0 {
+                    1
+                } else if l < 0.0 {
+                    0
+                } else {
+                    2
+                }
+            })
+            .collect();
+        let primal: Vec<u8> = c.linear.iter().map(|&l| u8::from(l > 0.0)).collect();
+        return (vec![], persist, primal);
+    }
+
+    let scale = c
+        .linear
+        .iter()
+        .map(|w| w.abs())
+        .chain(c.quad.iter().map(|e| e.2.abs()))
+        .fold(1.0f64, f64::max);
+    let eps = scale * 1e-12;
+
+    let src = 2 * n;
+    let snk = 2 * n + 1;
+    let mut dinic = Dinic::new(2 * n + 2, eps);
+
+    // Track pairwise arc handles for O(1) exact message extraction after max-flow.
+    enum PairHandle {
+        Pos([(usize, usize); 4]), // (u->v, !v->!u, v->u, !u->!v)
+        Neg([(usize, usize); 2]), // (u->!v, v->!u)
+    }
+    let mut handles = Vec::with_capacity(m);
+    let mut l2: Vec<f64> = c.linear.iter().map(|&w| 2.0 * w).collect();
+
+    for &(u, v, w) in &c.quad {
+        if w > 0.0 {
+            l2[u] += w;
+            l2[v] += w;
+            let h0 = dinic.add_edge(u, v, w);
+            let h1 = dinic.add_edge(n + v, n + u, w);
+            let h2 = dinic.add_edge(v, u, w);
+            let h3 = dinic.add_edge(n + u, n + v, w);
+            handles.push(PairHandle::Pos([h0, h1, h2, h3]));
+        } else {
+            let p = -w;
+            let h0 = dinic.add_edge(u, n + v, 2.0 * p);
+            let h1 = dinic.add_edge(v, n + u, 2.0 * p);
+            handles.push(PairHandle::Neg([h0, h1]));
+        }
+    }
+    for (i, &li) in l2.iter().enumerate() {
+        if li > 0.0 {
+            dinic.add_edge(src, i, li);
+            dinic.add_edge(n + i, snk, li);
+        } else if li < 0.0 {
+            dinic.add_edge(i, snk, -li);
+            dinic.add_edge(src, n + i, -li);
+        }
+    }
+
+    let _ = dinic.max_flow(src, snk);
+    let reach_s = dinic.reachable_from_source(src);
+    let reach_t = dinic.can_reach_sink(snk);
+
+    let mut qd = Vec::with_capacity(m);
+    for (&(_, _, w), h) in c.quad.iter().zip(&handles) {
+        match *h {
+            PairHandle::Pos([h0, h1, h2, h3]) => {
+                let f_uv = dinic.adj[h0.0][h0.1].flow;
+                let f_bv_bu = dinic.adj[h1.0][h1.1].flow;
+                let f_vu = dinic.adj[h2.0][h2.1].flow;
+                let f_bu_bv = dinic.adj[h3.0][h3.1].flow;
+                let delta = 0.25 * ((f_vu + f_bu_bv) - (f_uv + f_bv_bu));
+                let a = (0.5 * w + delta).clamp(0.0, w);
+                let b = (w - a).clamp(0.0, w);
+                qd.push([a, b]);
+            }
+            PairHandle::Neg([h0, h1]) => {
+                let f0 = dinic.adj[h0.0][h0.1].flow;
+                let f1 = dinic.adj[h1.0][h1.1].flow;
+                let gamma = (0.25 * (f0 + f1)).clamp(0.0, -w);
+                qd.push([-gamma, -gamma]);
+            }
+        }
+    }
+
+    // Picard-Queyranne strong persistency from residual cut closures.
+    let mut persist = vec![2u8; n];
+    let mut primal = vec![0u8; n];
+    for i in 0..n {
+        if reach_s[i] && reach_t[n + i] && !reach_s[n + i] && !reach_t[i] {
+            persist[i] = 1;
+            primal[i] = 1;
+        } else if reach_s[n + i] && reach_t[i] && !reach_s[i] && !reach_t[n + i] {
+            persist[i] = 0;
+            primal[i] = 0;
+        } else {
+            primal[i] = u8::from(reach_s[i]);
+        }
+    }
+    (qd, persist, primal)
+}
+
+/// Apply Hammer-Rudeanu (1968) first-order discrete derivative fixing on a general PUBO
+/// using the Kani-verified `kernels::qubo::linear_persist` kernel (fixed-point on linear
+/// + incident positive/negative weights).
+fn hammer_rudeanu_persist(c: &Canonical) -> Vec<u8> {
+    let n = c.n;
+    let mut pos = vec![0.0f64; n];
+    let mut neg = vec![0.0f64; n];
+    for &(u, v, w) in &c.quad {
+        if w > 0.0 {
+            pos[u] += w;
+            pos[v] += w;
+        } else {
+            neg[u] += w;
+            neg[v] += w;
+        }
+    }
+    for (vars, w) in &c.higher {
+        for &v in vars {
+            if *w > 0.0 {
+                pos[v] += *w;
+            } else {
+                neg[v] += *w;
+            }
+        }
+    }
+    // Scale safely to i128 with conservative margins so floating rounding can never flip a fixing.
+    let scale_ref = c
+        .linear
+        .iter()
+        .map(|w| w.abs())
+        .chain(pos.iter().copied())
+        .chain(neg.iter().map(|w| w.abs()))
+        .fold(0.0f64, f64::max);
+    if scale_ref == 0.0 {
+        return vec![0; n];
+    }
+    let mult = ((1u64 << 45) as f64) / scale_ref;
+    let mut out = vec![2u8; n];
+    for i in 0..n {
+        let lin_i = (c.linear[i] * mult).trunc() as i128;
+        // Over-approximate pos (ceil) and neg (floor) by +/- 16 ulps for strict soundness.
+        let pos_i = (pos[i] * mult).ceil() as i128 + 16;
+        let neg_i = (neg[i] * mult).floor() as i128 - 16;
+        out[i] = linear_persist(lin_i, pos_i.max(0), neg_i.min(0));
+    }
+    out
+}
+
 fn heats(rows: impl Iterator<Item = f64>) -> Vec<f64> {
     let mut squares: Vec<f64> = rows.filter(|&s| s > 0.).collect();
     if squares.is_empty() {
@@ -207,24 +631,44 @@ fn quantize_qubo(n: usize, linear: &[f64], quad: &[Edge]) -> (Vec<i64>, Vec<usiz
         mantissa.checked_shr(shift as u32).unwrap_or(0) as i64 * i64::from(sign)
     };
     let lin: Vec<i64> = linear.iter().map(|&w| scale(w)).collect();
-    let mut near = vec![vec![]; n];
+    // Flat two-pass CSR build (zero Vec<Vec<Link>> allocations).
+    let mut deg = vec![0usize; n];
+    for &(u, v, w) in quad {
+        if scale(w) != 0 {
+            deg[u] += 1;
+            deg[v] += 1;
+        }
+    }
+    let mut start = vec![0usize; n + 1];
+    for i in 0..n {
+        start[i + 1] = start[i] + deg[i];
+    }
+    let mut list = vec![(0u32, 0i64); start[n]];
+    let mut cur = start[..n].to_vec();
     for &(u, v, w) in quad {
         let q = scale(w);
         if q != 0 {
-            near[u].push((v as u32, q));
-            near[v].push((u as u32, q));
+            list[cur[u]] = (v as u32, q);
+            cur[u] += 1;
+            list[cur[v]] = (u as u32, q);
+            cur[v] += 1;
         }
     }
-    let mut start = vec![0];
-    for row in &near {
-        start.push(start[start.len() - 1] + row.len());
-    }
-    (lin, start, near.concat())
+    (lin, start, list)
 }
 
-fn anneal_qubo(c: &Canonical, seed: u64, shots: usize, answer: &mut [u8]) {
-    let n = c.n;
-    let (lin, start, list) = quantize_qubo(n, &c.linear, &c.quad);
+fn anneal_qubo_raw(
+    n: usize,
+    linear: &[f64],
+    quad: &[Edge],
+    seed: u64,
+    shots: usize,
+    answer: &mut [u8],
+) {
+    if n == 0 {
+        return;
+    }
+    let (lin, start, list) = quantize_qubo(n, linear, quad);
     let near = |v: usize| &list[start[v]..start[v + 1]];
     let heats = heats((0..n).map(|v| {
         let s = (lin[v] as f64) * (lin[v] as f64);
@@ -237,7 +681,7 @@ fn anneal_qubo(c: &Canonical, seed: u64, shots: usize, answer: &mut [u8]) {
         return;
     }
     let rounds = (SHORT * shots / 1000).clamp(4, SHORT);
-    let share = WORK.min(LOOKS * (n + c.quad.len().max(1)));
+    let share = WORK.min(LOOKS * (n + quad.len().max(1)));
     let mut rng = Rng(!seed);
     let mut x = vec![0u8; n];
     let mut gains = lin.clone();
@@ -269,49 +713,169 @@ fn anneal_qubo(c: &Canonical, seed: u64, shots: usize, answer: &mut [u8]) {
         }
         merge(near, &mut best, &mut x, &mut gains, &mut queue);
     }
-    if evaluate_canonical(c, &best) > evaluate_canonical(c, answer) {
+    let eval = |bits: &[u8]| -> f64 {
+        let mut s = 0.0;
+        for (i, &w) in linear.iter().enumerate() {
+            if bits[i] == 1 {
+                s += w;
+            }
+        }
+        for &(u, v, w) in quad {
+            if bits[u] == 1 && bits[v] == 1 {
+                s += w;
+            }
+        }
+        s
+    };
+    if eval(&best) > eval(answer) {
         answer.copy_from_slice(&best);
+    }
+}
+
+/// Fold strongly persistent variables into a reduced residual QUBO, try exact component
+/// elimination on the residual core, and run SA only on unfixed non-exact variables.
+fn solve_residual_qubo(c: &Canonical, persist: &[u8], seed: u64, shots: usize, answer: &mut [u8]) {
+    let n = c.n;
+    let free: Vec<usize> = (0..n).filter(|&i| persist[i] == 2).collect();
+    if free.is_empty() {
+        if evaluate_canonical(c, persist) > evaluate_canonical(c, answer) {
+            answer.copy_from_slice(persist);
+        }
+        return;
+    }
+
+    let mut map = vec![usize::MAX; n];
+    for (li, &v) in free.iter().enumerate() {
+        map[v] = li;
+    }
+    let k = free.len();
+    let mut sub_lin: Vec<f64> = free.iter().map(|&v| c.linear[v]).collect();
+    let mut sub_quad: Vec<Edge> = Vec::new();
+    for &(u, v, w) in &c.quad {
+        match (persist[u], persist[v]) {
+            (2, 2) => sub_quad.push((map[u], map[v], w)),
+            (1, 2) => sub_lin[map[v]] += w,
+            (2, 1) => sub_lin[map[u]] += w,
+            _ => {}
+        }
+    }
+
+    let mut sub_ans: Vec<u8> = free.iter().map(|&v| answer[v]).collect();
+    let solved_exact =
+        k < n && solve_exact_decomposed(k, &sub_lin, &sub_quad, &mut sub_ans).is_some();
+    if !solved_exact {
+        anneal_qubo_raw(k, &sub_lin, &sub_quad, seed, shots, &mut sub_ans);
+    }
+    let mut cand = persist.to_vec();
+    for (li, &v) in free.iter().enumerate() {
+        cand[v] = sub_ans[li];
+    }
+    if evaluate_canonical(c, &cand) > evaluate_canonical(c, answer) {
+        answer.copy_from_slice(&cand);
+    }
+}
+
+/// Flat CSR representation of PUBO terms (degree >= 2) for cache-resident O(1) flip deltas.
+struct FlatPubo {
+    term_ptr: Vec<usize>,
+    term_vars: Vec<u32>,
+    term_w: Vec<f64>,
+    adj_ptr: Vec<usize>,
+    adj_terms: Vec<u32>,
+}
+
+impl FlatPubo {
+    fn from_canonical(c: &Canonical) -> Self {
+        let n = c.n;
+        let m = c.quad.len() + c.higher.len();
+        let total_inc: usize =
+            2 * c.quad.len() + c.higher.iter().map(|(v, _)| v.len()).sum::<usize>();
+        let mut term_ptr = Vec::with_capacity(m + 1);
+        let mut term_vars = Vec::with_capacity(total_inc);
+        let mut term_w = Vec::with_capacity(m);
+        let mut deg = vec![0usize; n];
+
+        term_ptr.push(0);
+        for &(u, v, w) in &c.quad {
+            term_vars.push(u as u32);
+            term_vars.push(v as u32);
+            term_ptr.push(term_vars.len());
+            term_w.push(w);
+            deg[u] += 1;
+            deg[v] += 1;
+        }
+        for (vars, w) in &c.higher {
+            for &v in vars {
+                term_vars.push(v as u32);
+                deg[v] += 1;
+            }
+            term_ptr.push(term_vars.len());
+            term_w.push(*w);
+        }
+
+        let mut adj_ptr = vec![0usize; n + 1];
+        for i in 0..n {
+            adj_ptr[i + 1] = adj_ptr[i] + deg[i];
+        }
+        let mut adj_terms = vec![0u32; adj_ptr[n]];
+        let mut cur = adj_ptr[..n].to_vec();
+        for ti in 0..m {
+            for &v in &term_vars[term_ptr[ti]..term_ptr[ti + 1]] {
+                let vu = v as usize;
+                adj_terms[cur[vu]] = ti as u32;
+                cur[vu] += 1;
+            }
+        }
+        Self {
+            term_ptr,
+            term_vars,
+            term_w,
+            adj_ptr,
+            adj_terms,
+        }
+    }
+
+    #[inline]
+    fn num_terms(&self) -> usize {
+        self.term_w.len()
+    }
+
+    #[inline]
+    fn term_deg(&self, ti: usize) -> usize {
+        self.term_ptr[ti + 1] - self.term_ptr[ti]
     }
 }
 
 fn exhaustive_pubo(c: &Canonical, answer: &mut [u8]) {
     let n = c.n;
-    let mut terms: Vec<(Vec<usize>, f64)> = Vec::with_capacity(c.quad.len() + c.higher.len());
-    for &(u, v, w) in &c.quad {
-        terms.push((vec![u, v], w));
-    }
-    for (vars, w) in &c.higher {
-        terms.push((vars.clone(), *w));
-    }
-    let mut adj = vec![vec![]; n];
-    for (ti, (vars, _)) in terms.iter().enumerate() {
-        for &v in vars {
-            adj[v].push(ti);
-        }
-    }
+    let fp = FlatPubo::from_canonical(c);
+    let m = fp.num_terms();
     let mut x = vec![0u8; n];
-    let mut active = vec![0usize; terms.len()];
+    let mut active = vec![0u16; m];
     let mut cur = c.constant;
     let mut best_val = cur;
     let mut best_mask = 0usize;
     let total = 1usize << n;
     for step in 1..total {
         let bit = step.trailing_zeros() as usize;
+        let adj = &fp.adj_terms[fp.adj_ptr[bit]..fp.adj_ptr[bit + 1]];
         if x[bit] == 0 {
             x[bit] = 1;
             cur += c.linear[bit];
-            for &ti in &adj[bit] {
+            for &ti in adj {
+                let ti = ti as usize;
                 active[ti] += 1;
-                if active[ti] == terms[ti].0.len() {
-                    cur += terms[ti].1;
+                if usize::from(active[ti]) == fp.term_deg(ti) {
+                    cur += fp.term_w[ti];
                 }
             }
         } else {
             x[bit] = 0;
             cur -= c.linear[bit];
-            for &ti in &adj[bit] {
-                if active[ti] == terms[ti].0.len() {
-                    cur -= terms[ti].1;
+            for &ti in adj {
+                let ti = ti as usize;
+                if usize::from(active[ti]) == fp.term_deg(ti) {
+                    cur -= fp.term_w[ti];
                 }
                 active[ti] -= 1;
             }
@@ -327,25 +891,24 @@ fn exhaustive_pubo(c: &Canonical, answer: &mut [u8]) {
     }
 }
 
-fn anneal_pubo(c: &Canonical, seed: u64, shots: usize, answer: &mut [u8]) {
+/// Flat-CSR PUBO simulated annealing maintaining O(1) incremental `gains[v]` via
+/// `missing_xor[ti]` (zero inner-loop work on rejected moves) and Hammer-Rudeanu fixing.
+fn anneal_pubo(c: &Canonical, persist: &[u8], seed: u64, shots: usize, answer: &mut [u8]) {
     let n = c.n;
-    let mut terms: Vec<(Vec<usize>, f64)> = Vec::with_capacity(c.quad.len() + c.higher.len());
-    for &(u, v, w) in &c.quad {
-        terms.push((vec![u, v], w));
-    }
-    for (vars, w) in &c.higher {
-        terms.push((vars.clone(), *w));
-    }
-    let mut adj = vec![vec![]; n];
-    for (ti, (vars, _)) in terms.iter().enumerate() {
-        for &v in vars {
-            adj[v].push(ti);
+    let fp = FlatPubo::from_canonical(c);
+    let m = fp.num_terms();
+    let free: Vec<usize> = (0..n).filter(|&v| persist[v] == 2).collect();
+    if free.is_empty() {
+        if evaluate_canonical(c, persist) > evaluate_canonical(c, answer) {
+            answer.copy_from_slice(persist);
         }
+        return;
     }
-    let heats = heats((0..n).map(|v| {
+    let heats = heats(free.iter().map(|&v| {
         let mut s = c.linear[v] * c.linear[v];
-        for &ti in &adj[v] {
-            s += terms[ti].1 * terms[ti].1;
+        for &ti in &fp.adj_terms[fp.adj_ptr[v]..fp.adj_ptr[v + 1]] {
+            let w = fp.term_w[ti as usize];
+            s += w * w;
         }
         s
     }));
@@ -354,56 +917,112 @@ fn anneal_pubo(c: &Canonical, seed: u64, shots: usize, answer: &mut [u8]) {
     }
     let mut rng = Rng(!seed);
     let mut best = answer.to_vec();
+    for (i, &p) in persist.iter().enumerate() {
+        if p != 2 {
+            best[i] = p;
+        }
+    }
     let mut best_val = evaluate_canonical(c, &best);
     let restarts = (shots / 40).clamp(4, 24);
-    let sweeps = (128 * 1024 / (n + terms.len()).max(1)).clamp(32, 512);
+    let sweeps = (128 * 1024 / (free.len() + m).max(1)).clamp(32, 512);
     let mut x = vec![0u8; n];
-    let mut active = vec![0usize; terms.len()];
+    let mut active = vec![0u16; m];
+    let mut missing_xor = vec![0u32; m];
+    let mut gains = vec![0.0f64; n];
 
     for restart in 0..restarts {
         if restart == 0 {
             x.copy_from_slice(&best);
         } else {
-            for slot in &mut x {
-                *slot = (rng.next() & 1) as u8;
+            for i in 0..n {
+                x[i] = if persist[i] != 2 {
+                    persist[i]
+                } else {
+                    (rng.next() & 1) as u8
+                };
             }
         }
-        active.fill(0);
-        for (ti, (vars, _)) in terms.iter().enumerate() {
-            active[ti] = vars.iter().filter(|&&v| x[v] == 1).count();
+        // Initialize active counts, missing_xor, and exact per-variable flip gains.
+        for i in 0..n {
+            gains[i] = if x[i] == 0 { c.linear[i] } else { -c.linear[i] };
         }
+        for ti in 0..m {
+            let vars = &fp.term_vars[fp.term_ptr[ti]..fp.term_ptr[ti + 1]];
+            let deg = vars.len();
+            let mut act = 0u16;
+            let mut mxor = 0u32;
+            for &v in vars {
+                if x[v as usize] == 1 {
+                    act += 1;
+                } else {
+                    mxor ^= v;
+                }
+            }
+            active[ti] = act;
+            missing_xor[ti] = mxor;
+            let w = fp.term_w[ti];
+            if usize::from(act) == deg {
+                for &v in vars {
+                    gains[v as usize] -= w;
+                }
+            } else if usize::from(act) + 1 == deg {
+                gains[mxor as usize] += w;
+            }
+        }
+
         let mut cur = evaluate_canonical(c, &x);
         for sweep in 0..=sweeps {
             let step = (HEATS * sweep) / sweeps.max(1);
             let heat = heats.get(step).copied().unwrap_or(0.);
             let mut moved = false;
-            for v in 0..n {
-                let mut delta = if x[v] == 0 { c.linear[v] } else { -c.linear[v] };
-                if x[v] == 0 {
-                    for &ti in &adj[v] {
-                        if active[ti] + 1 == terms[ti].0.len() {
-                            delta += terms[ti].1;
-                        }
-                    }
-                } else {
-                    for &ti in &adj[v] {
-                        if active[ti] == terms[ti].0.len() {
-                            delta -= terms[ti].1;
-                        }
-                    }
-                }
+            for &v in &free {
+                let delta = gains[v];
                 if delta > 0. || (heat > 0. && (-delta) < heat * luck(&mut rng)) {
                     moved = true;
                     cur += delta;
+                    let vu = v as u32;
+                    let adj = &fp.adj_terms[fp.adj_ptr[v]..fp.adj_ptr[v + 1]];
                     if x[v] == 0 {
                         x[v] = 1;
-                        for &ti in &adj[v] {
+                        gains[v] -= 2.0 * c.linear[v];
+                        for &ti_u in adj {
+                            let ti = ti_u as usize;
+                            let deg = fp.term_deg(ti);
+                            let old_a = usize::from(active[ti]);
                             active[ti] += 1;
+                            missing_xor[ti] ^= vu;
+                            let w = fp.term_w[ti];
+                            if old_a + 1 == deg {
+                                // Was waiting solely on v (+w on v); now all ones (-w on all vars).
+                                gains[v] -= w;
+                                for &u in &fp.term_vars[fp.term_ptr[ti]..fp.term_ptr[ti + 1]] {
+                                    gains[u as usize] -= w;
+                                }
+                            } else if old_a + 2 == deg {
+                                // Now exactly one missing var = missing_xor[ti].
+                                gains[missing_xor[ti] as usize] += w;
+                            }
                         }
                     } else {
                         x[v] = 0;
-                        for &ti in &adj[v] {
+                        gains[v] += 2.0 * c.linear[v];
+                        for &ti_u in adj {
+                            let ti = ti_u as usize;
+                            let deg = fp.term_deg(ti);
+                            let old_a = usize::from(active[ti]);
+                            let w = fp.term_w[ti];
+                            if old_a == deg {
+                                // Was all ones (-w on all vars); now waiting solely on v (+w on v).
+                                for &u in &fp.term_vars[fp.term_ptr[ti]..fp.term_ptr[ti + 1]] {
+                                    gains[u as usize] += w;
+                                }
+                                gains[v] += w;
+                            } else if old_a + 1 == deg {
+                                // Was waiting solely on old missing_xor[ti] (+w); now 2 missing.
+                                gains[missing_xor[ti] as usize] -= w;
+                            }
                             active[ti] -= 1;
+                            missing_xor[ti] ^= vu;
                         }
                     }
                     if cur > best_val {
@@ -495,6 +1114,91 @@ fn exact_hyperedge_ceiling_big(weight: &BigInt, duals: &[BigInt]) -> BigInt {
     }
 }
 
+/// Exact comparison between finite `f64` and `val * 2^exp` with zero heap allocation.
+fn cmp_f64_to_i128(f: f64, val: i128, exp: i32) -> Ordering {
+    if f == 0.0 {
+        return 0i128.cmp(&val);
+    }
+    let (fm, fe, fs) = f.integer_decode();
+    let f_neg = fs < 0;
+    let v_neg = val < 0;
+    if f_neg != v_neg {
+        return if f_neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let vm = val.unsigned_abs();
+    if vm == 0 {
+        return if f_neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    // Compare positive magnitudes `fm * 2^fe` vs `vm * 2^exp`.
+    let fe = i32::from(fe);
+    let f_msb = fe + (63 - fm.leading_zeros() as i32);
+    let v_msb = exp + (127 - vm.leading_zeros() as i32);
+    let mag_ord = match f_msb.cmp(&v_msb) {
+        Ordering::Equal => {
+            // Align MSBs to bit 127 of u128.
+            let f_norm = u128::from(fm) << (fm.leading_zeros() + 64);
+            let v_norm = vm << vm.leading_zeros();
+            f_norm.cmp(&v_norm)
+        }
+        ord => ord,
+    };
+    if f_neg {
+        mag_ord.reverse()
+    } else {
+        mag_ord
+    }
+}
+
+/// Allocation-free directed upward rounding: returns the smallest `f64 >= val * 2^exp`.
+fn i128_to_f64_ceil(val: i128, exp: i32) -> f64 {
+    if val == 0 {
+        return 0.0;
+    }
+    let neg = val < 0;
+    let mag = val.unsigned_abs();
+    let bits = 128 - mag.leading_zeros();
+    let mut f = if bits > 53 {
+        let shift = bits - 53;
+        let mut hi = (mag >> shift) as u64;
+        let rem = mag & ((1u128 << shift) - 1);
+        if !neg && rem != 0 {
+            hi += 1;
+        }
+        let v = libm::ldexp(hi as f64, exp + shift as i32);
+        if neg {
+            -v
+        } else {
+            v
+        }
+    } else {
+        let v = libm::ldexp(mag as f64, exp);
+        if neg {
+            -v
+        } else {
+            v
+        }
+    };
+    if !f.is_finite() {
+        return if neg {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    while cmp_f64_to_i128(f, val, exp).is_lt() {
+        f = f.next_up();
+    }
+    f
+}
+
 /// Convert `val * 2^exp` to `f64`, rounding strictly upward (`result >= val * 2^exp`).
 fn big_to_f64_ceil(val: &BigInt, exp: i32) -> f64 {
     if val.is_zero() {
@@ -525,7 +1229,6 @@ fn big_to_f64_ceil(val: &BigInt, exp: i32) -> f64 {
         };
     }
     if exact {
-        // Verify exact representability (handles subnormals cleanly).
         if cmp_f64_to_big(f, val, exp).is_lt() {
             f = f.next_up();
         }
@@ -537,7 +1240,7 @@ fn big_to_f64_ceil(val: &BigInt, exp: i32) -> f64 {
     f
 }
 
-fn cmp_f64_to_big(f: f64, val: &BigInt, exp: i32) -> std::cmp::Ordering {
+fn cmp_f64_to_big(f: f64, val: &BigInt, exp: i32) -> Ordering {
     if f == 0.0 {
         return BigInt::zero().cmp(val);
     }
@@ -554,8 +1257,9 @@ fn cmp_f64_to_big(f: f64, val: &BigInt, exp: i32) -> std::cmp::Ordering {
 }
 
 /// Compute exact upper bound `U >= max_x Q_canonical(x)` for the given dual messages,
-/// using the verified `kernels::qubo::hyperedge_ceiling` in exact `i128` whenever the
-/// binary exponent span fits, and falling back to exact `BigInt` for extreme spans.
+/// using the verified `kernels::qubo::hyperedge_ceiling` in exact `i128` with zero
+/// `BigInt` allocations whenever the binary exponent span fits, and falling back to
+/// exact `BigInt` for extreme spans.
 fn exact_dual_bound_f64_ceil(
     c: &Canonical,
     quad_duals: &[[f64; 2]],
@@ -593,7 +1297,7 @@ fn exact_dual_bound_f64_ceil(
         return 0.0;
     }
 
-    // Fast exact i128 path invoking the Kani-verified `hyperedge_ceiling` kernel directly.
+    // Fast exact allocation-free i128 path invoking Kani-verified `hyperedge_ceiling`.
     if high - low <= 54 {
         let to_i128 = |w: f64| -> Option<i128> {
             if w == 0.0 {
@@ -615,7 +1319,6 @@ fn exact_dual_bound_f64_ceil(
                 let wi = to_i128(w)?;
                 let ai = to_i128(a)?;
                 let bi = to_i128(b)?;
-                // Ensure hyperedge_ceiling cannot overflow internally.
                 if wi.unsigned_abs() > (u128::MAX >> 10)
                     || ai.unsigned_abs() > (u128::MAX >> 10)
                     || bi.unsigned_abs() > (u128::MAX >> 10)
@@ -651,11 +1354,10 @@ fn exact_dual_bound_f64_ceil(
             Some(total)
         };
         if let Some(total) = try_i128() {
-            return big_to_f64_ceil(&BigInt::from(total), low);
+            return i128_to_f64_ceil(total, low);
         }
     }
 
-    // Exact arbitrary-precision fallback for extreme exponent ranges.
     let to_big = |w: f64| -> BigInt {
         if w == 0.0 {
             return BigInt::zero();
@@ -690,15 +1392,38 @@ fn exact_dual_bound_f64_ceil(
     big_to_f64_ceil(&total, low)
 }
 
-/// Optimize roof-duality / hyperedge dual messages via Polyak subgradient descent.
-/// Returns `(certified_upper_bound_f64, quad_duals, higher_duals)` and updates `answer`
-/// if primal extraction finds a strictly better binary assignment.
-fn dual_decomposition(c: &Canonical, answer: &mut [u8]) -> (f64, Vec<[f64; 2]>, Vec<Vec<f64>>) {
+/// Optimize higher-order PUBO dual messages via Polyak subgradient descent using flat
+/// contiguous arrays (no nested `Vec<Vec<...>>` allocations in the inner loop).
+fn dual_decomposition_pubo(
+    c: &Canonical,
+    answer: &mut [u8],
+) -> (f64, Vec<[f64; 2]>, Vec<Vec<f64>>) {
     let n = c.n;
     let m_q = c.quad.len();
-    let total_inc: usize = 2 * m_q + c.higher.iter().map(|(v, _)| v.len()).sum::<usize>();
+    let m_h = c.higher.len();
+    let h_inc: usize = c.higher.iter().map(|(v, _)| v.len()).sum();
+    let total_inc = 2 * m_q + h_inc;
     if total_inc == 0 {
         return (exact_dual_bound_f64_ceil(c, &[], &[]), vec![], vec![]);
+    }
+
+    let mut h_ptr = Vec::with_capacity(m_h + 1);
+    let mut h_vars = Vec::with_capacity(h_inc);
+    let mut h_w = Vec::with_capacity(m_h);
+    let mut hd_flat = Vec::with_capacity(h_inc);
+    h_ptr.push(0);
+    for (vars, w) in &c.higher {
+        let init = if *w > 0.0 {
+            *w / vars.len() as f64
+        } else {
+            0.0
+        };
+        for &v in vars {
+            h_vars.push(v as u32);
+            hd_flat.push(init);
+        }
+        h_ptr.push(h_vars.len());
+        h_w.push(*w);
     }
 
     let mut qd: Vec<[f64; 2]> = c
@@ -712,20 +1437,9 @@ fn dual_decomposition(c: &Canonical, answer: &mut [u8]) -> (f64, Vec<[f64; 2]>, 
             }
         })
         .collect();
-    let mut hd: Vec<Vec<f64>> = c
-        .higher
-        .iter()
-        .map(|(vars, w)| {
-            if *w > 0.0 {
-                vec![*w / vars.len() as f64; vars.len()]
-            } else {
-                vec![0.0; vars.len()]
-            }
-        })
-        .collect();
 
     let mut best_qd = qd.clone();
-    let mut best_hd = hd.clone();
+    let mut best_hd_flat = hd_flat.clone();
     let mut best_dual = f64::INFINITY;
     let mut best_primal = evaluate_canonical(c, answer);
 
@@ -733,7 +1447,7 @@ fn dual_decomposition(c: &Canonical, answer: &mut [u8]) -> (f64, Vec<[f64; 2]>, 
     let mut rem = vec![0.0; n];
     let mut x_star = vec![0u8; n];
     let mut q_u = vec![[0u8; 2]; m_q];
-    let mut h_u: Vec<Vec<u8>> = c.higher.iter().map(|(v, _)| vec![0u8; v.len()]).collect();
+    let mut h_u_flat = vec![0u8; h_inc];
     let mut step = 1.5;
     let mut stale = 0usize;
 
@@ -745,10 +1459,12 @@ fn dual_decomposition(c: &Canonical, answer: &mut [u8]) -> (f64, Vec<[f64; 2]>, 
             rem[u] += d[0];
             rem[v] += d[1];
         }
-        for (idx, ((vars, w), d)) in c.higher.iter().zip(&hd).enumerate() {
-            dual += ceiling_f64_with_argmax(*w, d, &mut h_u[idx]);
-            for (&v, &dv) in vars.iter().zip(d) {
-                rem[v] += dv;
+        for ti in 0..m_h {
+            let s = h_ptr[ti];
+            let e = h_ptr[ti + 1];
+            dual += ceiling_f64_with_argmax(h_w[ti], &hd_flat[s..e], &mut h_u_flat[s..e]);
+            for k in s..e {
+                rem[h_vars[k] as usize] += hd_flat[k];
             }
         }
         for i in 0..n {
@@ -762,7 +1478,7 @@ fn dual_decomposition(c: &Canonical, answer: &mut [u8]) -> (f64, Vec<[f64; 2]>, 
         if dual < best_dual - 1e-12 * (1.0 + best_dual.abs()) {
             best_dual = dual;
             best_qd.clone_from(&qd);
-            best_hd.clone_from(&hd);
+            best_hd_flat.clone_from(&hd_flat);
             stale = 0;
         } else {
             stale += 1;
@@ -780,11 +1496,9 @@ fn dual_decomposition(c: &Canonical, answer: &mut [u8]) -> (f64, Vec<[f64; 2]>, 
             let g1 = f64::from(x_star[v] as i8 - u_star[1] as i8);
             norm2 += g0 * g0 + g1 * g1;
         }
-        for ((vars, _), u_star) in c.higher.iter().zip(&h_u) {
-            for (&v, &uv) in vars.iter().zip(u_star) {
-                let g = f64::from(x_star[v] as i8 - uv as i8);
-                norm2 += g * g;
-            }
+        for k in 0..h_inc {
+            let g = f64::from(x_star[h_vars[k] as usize] as i8 - h_u_flat[k] as i8);
+            norm2 += g * g;
         }
         let gap = (dual - best_primal).max(0.0);
         if norm2 == 0.0 || gap <= 1e-11 * (1.0 + best_primal.abs()) || step < 1e-7 {
@@ -794,7 +1508,7 @@ fn dual_decomposition(c: &Canonical, answer: &mut [u8]) -> (f64, Vec<[f64; 2]>, 
             step *= 0.65;
             stale = 0;
             qd.clone_from(&best_qd);
-            hd.clone_from(&best_hd);
+            hd_flat.clone_from(&best_hd_flat);
             continue;
         }
         let alpha = step * (gap + 1e-9 * (1.0 + best_primal.abs())) / norm2;
@@ -802,14 +1516,14 @@ fn dual_decomposition(c: &Canonical, answer: &mut [u8]) -> (f64, Vec<[f64; 2]>, 
             d[0] -= alpha * f64::from(x_star[u] as i8 - u_star[0] as i8);
             d[1] -= alpha * f64::from(x_star[v] as i8 - u_star[1] as i8);
         }
-        for (((vars, _), u_star), d) in c.higher.iter().zip(&h_u).zip(&mut hd) {
-            for ((&v, &uv), dv) in vars.iter().zip(u_star).zip(d.iter_mut()) {
-                *dv -= alpha * f64::from(x_star[v] as i8 - uv as i8);
-            }
+        for k in 0..h_inc {
+            hd_flat[k] -= alpha * f64::from(x_star[h_vars[k] as usize] as i8 - h_u_flat[k] as i8);
         }
     }
 
-    // Also try snapping near-zero duals to exact 0.0 and keeping whichever exact bound is tighter.
+    let best_hd: Vec<Vec<f64>> = (0..m_h)
+        .map(|ti| best_hd_flat[h_ptr[ti]..h_ptr[ti + 1]].to_vec())
+        .collect();
     let raw_bound = exact_dual_bound_f64_ceil(c, &best_qd, &best_hd);
     let zero_qd = vec![[0.0, 0.0]; m_q];
     let zero_hd: Vec<Vec<f64>> = c.higher.iter().map(|(v, _)| vec![0.0; v.len()]).collect();
@@ -833,7 +1547,6 @@ pub fn solve(
 ) -> Result<Value> {
     let c = canonicalize(n, constant, linear, quadratic, terms, sense)?;
     let mut answer = vec![0u8; n];
-    // Greedy linear initialization before SA/exact.
     for (i, &w) in c.linear.iter().enumerate() {
         if w > 0.0 {
             answer[i] = 1;
@@ -841,12 +1554,26 @@ pub fn solve(
     }
 
     let (bound_canon, proof) = if c.higher.is_empty() {
-        anneal_qubo(&c, seed, shots, &mut answer);
-        if let Some(order) = exact::qubo(n, &c.linear, &c.quad, &mut answer) {
+        // Rubric #1 & #2: Connected-component decomposition + exact elimination BEFORE annealing!
+        if let Some(order) = solve_exact_decomposed(n, &c.linear, &c.quad, &mut answer) {
             let best_canon = evaluate_canonical(&c, &answer);
             (best_canon, json!({"elimination_order": order}))
         } else {
-            let (bound_u, qd, _) = dual_decomposition(&c, &mut answer);
+            // Rubric #3 & #9: Exact Hammer-Hansen-Simeone (1984) QPBO roof-duality max-flow
+            // extracts BOTH the exact optimal dual_bound messages AND strong persistency!
+            let (mut qd, persist, x_cut) = qpbo_roof_dual(&c);
+            if evaluate_canonical(&c, &x_cut) > evaluate_canonical(&c, &answer) {
+                answer.copy_from_slice(&x_cut);
+            }
+            let mut bound_u = exact_dual_bound_f64_ceil(&c, &qd, &[]);
+            let zero_qd = vec![[0.0, 0.0]; c.quad.len()];
+            let zero_bound = exact_dual_bound_f64_ceil(&c, &zero_qd, &[]);
+            if zero_bound < bound_u {
+                bound_u = zero_bound;
+                qd = zero_qd;
+            }
+            // Search only the unfixed residual core after folding strongly persistent variables.
+            solve_residual_qubo(&c, &persist, seed, shots, &mut answer);
             let messages: Vec<Value> = c
                 .quad
                 .iter()
@@ -861,8 +1588,9 @@ pub fn solve(
         let best_canon = evaluate_canonical(&c, &answer);
         (best_canon, json!({"exhaustive": true}))
     } else {
-        anneal_pubo(&c, seed, shots, &mut answer);
-        let (bound_u, qd, hd) = dual_decomposition(&c, &mut answer);
+        let persist = hammer_rudeanu_persist(&c);
+        anneal_pubo(&c, &persist, seed, shots, &mut answer);
+        let (bound_u, qd, hd) = dual_decomposition_pubo(&c, &mut answer);
         let messages: Vec<Value> = c
             .quad
             .iter()
@@ -911,7 +1639,6 @@ mod tests {
 
     #[test]
     fn qubo_exact_and_min_sense() {
-        // Minimize -2 x0 - 3 x1 + 4 x0 x1 => min is -3 at [0, 1]
         let out = solve(
             2,
             1.0,
@@ -930,8 +1657,29 @@ mod tests {
     }
 
     #[test]
+    fn qubo_submodular_roof_dual_proves_exact_optimality() {
+        // Purely supermodular (w > 0 for max) dense 30-node QUBO: roof duality solves 100% exactly!
+        let n = 30;
+        let mut rng = Rng(999);
+        let linear: Vec<(usize, f64)> = (0..n)
+            .map(|i| (i, (rng.next() % 11) as f64 - 6.0))
+            .collect();
+        let mut quad = Vec::new();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if rng.next().is_multiple_of(3) {
+                    quad.push((i, j, 1.0 + (rng.next() % 5) as f64));
+                }
+            }
+        }
+        let out = solve(n, 0.0, &linear, &quad, &[], "max", 100, 1).unwrap();
+        let best = out["best"].as_f64().unwrap();
+        let bound = out["bound"].as_f64().unwrap();
+        assert!((bound - best).abs() <= 1e-9, "best={best}, bound={bound}");
+    }
+
+    #[test]
     fn qubo_dual_bound_is_sound() {
-        // Dense 40-node signed QUBO where treewidth is out of reach -> dual_bound!
         let n = 40;
         let mut rng = Rng(12345);
         let linear: Vec<(usize, f64)> = (0..n)
@@ -951,8 +1699,22 @@ mod tests {
     }
 
     #[test]
+    fn i128_ceil_matches_bigint_ceil() {
+        let mut rng = Rng(314159);
+        for &exp in &[-1080, -1074, -52, -10, 0, 10, 50] {
+            for _ in 0..500 {
+                let hi = (rng.next() as i128) << 64;
+                let lo = rng.next() as i128;
+                let v = (hi ^ lo) >> (rng.next() % 96);
+                let fast = i128_to_f64_ceil(v, exp);
+                let ref_v = big_to_f64_ceil(&BigInt::from(v), exp);
+                assert_eq!(fast.to_bits(), ref_v.to_bits(), "v={v}, exp={exp}");
+            }
+        }
+    }
+
+    #[test]
     fn pubo_exhaustive_and_large_dual_bound() {
-        // Degree-3 PUBO with n=4: exact exhaustive
         let out = solve(
             4,
             0.0,
@@ -969,7 +1731,6 @@ mod tests {
         assert_eq!(out["bound"], 5.0);
         assert_eq!(out["answer"], json!([0, 1, 1, 1]));
 
-        // Larger degree-3 PUBO (n=24): SA + certified higher-order dual_bound
         let out2 = solve(
             24,
             0.0,
