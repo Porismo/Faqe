@@ -3,7 +3,7 @@
 
 #[path = "../../src/faqe/native/kernels/sat.rs"]
 mod kernel;
-use kernel::{inspect_clause, lit_value, ClauseStatus};
+use kernel::{inspect_clause, lit_value, pack_lit, packed_lit_value, unpack_lit, ClauseStatus};
 
 fn satisfied_total(lits: &[i32], total: &[u8]) -> bool {
     let mut i = 0;
@@ -14,6 +14,34 @@ fn satisfied_total(lits: &[i32], total: &[u8]) -> bool {
         i += 1;
     }
     false
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(10)]
+fn packed_lit_bijection_and_negation() {
+    let wide: i32 = kani::any();
+    kani::assume(wide >= -4096 && wide <= 4096 && wide != 0);
+    let pw = pack_lit(wide);
+    assert!(unpack_lit(pw) == wide);
+    assert!(unpack_lit(pw ^ 1) == -wide);
+
+    let lit: i32 = kani::any();
+    kani::assume(lit >= -8 && lit <= 8 && lit != 0);
+    let p = pack_lit(lit);
+    let assign: [u8; 8] = core::array::from_fn(|_| {
+        let a: u8 = kani::any();
+        kani::assume(a <= 2);
+        a
+    });
+    let pv = packed_lit_value(p, &assign);
+    let nv = packed_lit_value(p ^ 1, &assign);
+    assert!(pv == lit_value(lit, &assign));
+    if pv == 0 {
+        assert!(nv == 0);
+    } else {
+        assert!(pv + nv == 3);
+    }
 }
 
 #[cfg(kani)]
@@ -69,6 +97,14 @@ fn clause_status_sound() {
 #[test]
 fn oracle() {
     assert_eq!(inspect_clause(&[], &[0, 0]), ClauseStatus::Conflict);
+    for lit in -32..=32 {
+        if lit == 0 {
+            continue;
+        }
+        let p = pack_lit(lit);
+        assert_eq!(unpack_lit(p), lit);
+        assert_eq!(unpack_lit(p ^ 1), -lit);
+    }
     let mut state = 20261230u64;
     let mut draw = |k: usize| {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -95,6 +131,9 @@ fn oracle() {
                 ((code / 9) % 3) as u8,
                 ((code / 27) % 3) as u8,
             ];
+            for &l in clause {
+                assert_eq!(packed_lit_value(pack_lit(l), &assign), lit_value(l, &assign));
+            }
             let status = inspect_clause(clause, &assign);
             let mut sat_count = 0usize;
             let mut unsat_count = 0usize;

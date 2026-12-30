@@ -5,7 +5,8 @@
 mod kernel;
 use kernel::{
     conjugate_cx, conjugate_cz, conjugate_h, conjugate_s, conjugate_sdg, pauli_mul_phase,
-    symplectic_anticommute,
+    pauli_mul_phase_word, symplectic_anticommute, transpose_64x64, word_cx, word_cz, word_h,
+    word_s, word_sdg,
 };
 
 #[cfg(kani)]
@@ -32,11 +33,11 @@ fn clifford_preserves_pauli_algebra() {
     // H^2 = I, S * Sdg = I, S^4 = I
     let (hx, hz, hf) = conjugate_h(x1, z1);
     let (hhx, hhz, hhf) = conjugate_h(hx, hz);
-    assert!(hhx == x1 && hhz == z1 && (hf ^ hhf) == false);
+    assert!(hhx == x1 && hhz == z1 && !(hf ^ hhf));
 
     let (sx, sz, sf) = conjugate_s(x1, z1);
     let (ux, uz, uf) = conjugate_sdg(sx, sz);
-    assert!(ux == x1 && uz == z1 && (sf ^ uf) == false);
+    assert!(ux == x1 && uz == z1 && !(sf ^ uf));
 
     // CX^2 = I, CZ^2 = I, CZ = H_1 CX H_1
     let (cx1, cz1, cx2, cz2, cf) = conjugate_cx(x1, z1, x2, z2);
@@ -83,6 +84,72 @@ fn clifford_preserves_pauli_algebra() {
         (qz1c as u64) | ((qz2c as u64) << 1),
     );
     assert!(a_before == a_after);
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn bitsliced_clifford_and_phase_match_scalar() {
+    let x1 = (kani::any::<u8>() & 15) as u64;
+    let z1 = (kani::any::<u8>() & 15) as u64;
+    let x2 = (kani::any::<u8>() & 15) as u64;
+    let z2 = (kani::any::<u8>() & 15) as u64;
+    let r0 = (kani::any::<u8>() & 15) as u64;
+
+    // 1. Word-parallel pauli_mul_phase_word matches scalar sum over 4 qubits.
+    let mut scalar_phase = 0u32;
+    for q in 0..4 {
+        scalar_phase += pauli_mul_phase(
+            ((x1 >> q) & 1) != 0,
+            ((z1 >> q) & 1) != 0,
+            ((x2 >> q) & 1) != 0,
+            ((z2 >> q) & 1) != 0,
+        ) as u32;
+    }
+    assert!(pauli_mul_phase_word(x1, z1, x2, z2) == (scalar_phase & 3));
+
+    // 2. Bit-sliced word_h, word_s, word_sdg, word_cx, word_cz match scalar lane-by-lane.
+    let (mut hx, mut hz, mut hr) = (x1, z1, r0);
+    word_h(&mut hx, &mut hz, &mut hr);
+    let (mut sz, mut sr) = (z1, r0);
+    word_s(x1, &mut sz, &mut sr);
+    let (mut dz, mut dr) = (z1, r0);
+    word_sdg(x1, &mut dz, &mut dr);
+    let (mut czc, mut cxt, mut cr) = (z1, x2, r0);
+    word_cx(x1, &mut czc, &mut cxt, z2, &mut cr);
+    let (mut zza, mut zzb, mut zr) = (z1, z2, r0);
+    word_cz(x1, &mut zza, x2, &mut zzb, &mut zr);
+
+    for lane in 0..4 {
+        let bx1 = ((x1 >> lane) & 1) != 0;
+        let bz1 = ((z1 >> lane) & 1) != 0;
+        let bx2 = ((x2 >> lane) & 1) != 0;
+        let bz2 = ((z2 >> lane) & 1) != 0;
+        let br0 = ((r0 >> lane) & 1) != 0;
+
+        let (ehx, ehz, ehf) = conjugate_h(bx1, bz1);
+        assert!((((hx >> lane) & 1) != 0) == ehx);
+        assert!((((hz >> lane) & 1) != 0) == ehz);
+        assert!((((hr >> lane) & 1) != 0) == (br0 ^ ehf));
+
+        let (_, esz, esf) = conjugate_s(bx1, bz1);
+        assert!((((sz >> lane) & 1) != 0) == esz);
+        assert!((((sr >> lane) & 1) != 0) == (br0 ^ esf));
+
+        let (_, edz, edf) = conjugate_sdg(bx1, bz1);
+        assert!((((dz >> lane) & 1) != 0) == edz);
+        assert!((((dr >> lane) & 1) != 0) == (br0 ^ edf));
+
+        let (_, eczc, ecxt, _, ecf) = conjugate_cx(bx1, bz1, bx2, bz2);
+        assert!((((czc >> lane) & 1) != 0) == eczc);
+        assert!((((cxt >> lane) & 1) != 0) == ecxt);
+        assert!((((cr >> lane) & 1) != 0) == (br0 ^ ecf));
+
+        let (_, ezza, _, ezzb, ezf) = conjugate_cz(bx1, bz1, bx2, bz2);
+        assert!((((zza >> lane) & 1) != 0) == ezza);
+        assert!((((zzb >> lane) & 1) != 0) == ezzb);
+        assert!((((zr >> lane) & 1) != 0) == (br0 ^ ezf));
+    }
 }
 
 #[cfg(test)]
@@ -188,7 +255,6 @@ fn oracle() {
     ];
     let paulis = [(false, false), (true, false), (false, true), (true, true)];
 
-    // Verify single-qubit Pauli multiplication table against 2x2 matrices.
     for &(x1, z1) in &paulis {
         for &(x2, z2) in &paulis {
             let e = pauli_mul_phase(x1, z1, x2, z2);
@@ -202,7 +268,42 @@ fn oracle() {
         }
     }
 
-    // Scaled integer Hadamard: H_scaled = sqrt(2) * H -> U P U^dag = 2 * P'
+    // Verify Eklundh 64x64 SWAR transpose and 64-way pauli_mul_phase_word.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        state
+    };
+    for _ in 0..200 {
+        let mut mat = [0u64; 64];
+        for row in &mut mat {
+            *row = next_u64();
+        }
+        let orig = mat;
+        transpose_64x64(&mut mat);
+        for r in 0..64 {
+            for c in 0..64 {
+                assert_eq!((mat[c] >> r) & 1, (orig[r] >> c) & 1);
+            }
+        }
+        transpose_64x64(&mut mat);
+        assert_eq!(mat, orig);
+
+        let (x1, z1, x2, z2) = (next_u64(), next_u64(), next_u64(), next_u64());
+        let mut ref_p = 0u32;
+        for q in 0..64 {
+            ref_p += pauli_mul_phase(
+                ((x1 >> q) & 1) != 0,
+                ((z1 >> q) & 1) != 0,
+                ((x2 >> q) & 1) != 0,
+                ((z2 >> q) & 1) != 0,
+            ) as u32;
+        }
+        assert_eq!(pauli_mul_phase_word(x1, z1, x2, z2), ref_p & 3);
+    }
+
     let h2 = [
         [C::ONE, C::ONE],
         [C::ONE, C { re: -1, im: 0 }],
@@ -248,7 +349,6 @@ fn oracle() {
         assert_eq!(mat_mul4(mat_mul4(sdg_mat, p), dagger4(sdg_mat)), expected_d);
     }
 
-    // Exact 4x4 CX and CZ matrices
     let cx = [
         [C::ONE, C::ZERO, C::ZERO, C::ZERO],
         [C::ZERO, C::ONE, C::ZERO, C::ZERO],

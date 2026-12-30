@@ -3,7 +3,7 @@
 
 #[path = "../../src/faqe/native/kernels/ilp.rs"]
 mod kernel;
-use kernel::{branch_bound, dual_gain, row_limits};
+use kernel::{branch_bound, dual_gain, reduced_cost_fix, row_limits, tighten_coeff};
 
 #[cfg(kani)]
 #[kani::proof]
@@ -51,6 +51,45 @@ fn row_limits_exact() {
     }
     assert!(lo <= lhs && lhs <= hi);
     assert!(lo == lo_attained && hi == hi_attained);
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(5)]
+fn bhw_tighten_preserves_binary_feasible_set() {
+    let small = || (kani::any::<u8>() & 15) as i128 - 8;
+    let a = [small(), small(), small()];
+    let rhs = small();
+    let max_lhs = (if a[0] > 0 { a[0] } else { 0 })
+        + (if a[1] > 0 { a[1] } else { 0 })
+        + (if a[2] > 0 { a[2] } else { 0 });
+    let (new_a0, new_rhs) = tighten_coeff(a[0], max_lhs, rhs);
+    let x0 = kani::any::<bool>();
+    let x1 = kani::any::<bool>();
+    let x2 = kani::any::<bool>();
+    let rest = (if x1 { a[1] } else { 0 }) + (if x2 { a[2] } else { 0 });
+    let old_ok = rest + (if x0 { a[0] } else { 0 }) <= rhs;
+    let new_ok = rest + (if x0 { new_a0 } else { 0 }) <= new_rhs;
+    assert!(old_ok == new_ok);
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(4)]
+fn reduced_cost_fix_sound() {
+    let small = || (kani::any::<u8>() & 15) as i128 - 8;
+    let p_dot_b = small();
+    let g0 = small();
+    let g1 = small();
+    let target = small();
+    let bnd = branch_bound(p_dot_b, &[g0, g1], &[2, 2]);
+    let fix = reduced_cost_fix(bnd, g0, target);
+    let x0 = kani::any::<bool>() as u8;
+    let x1 = kani::any::<bool>() as u8;
+    let leaf = branch_bound(p_dot_b, &[g0, g1], &[x0, x1]);
+    if fix < 2 && x0 != fix {
+        assert!(leaf < target);
+    }
 }
 
 #[cfg(kani)]
@@ -159,6 +198,32 @@ fn oracle() {
             }
         }
         assert_eq!((lo, hi), (best_lo, best_hi));
+
+        // Verify Bradley-Hammer-Wolsey tightening preserves exact binary feasible set.
+        let rhs = draw(35) as i128 - 10;
+        let mut a128: [i128; 6] = core::array::from_fn(|j| coeffs[j] as i128);
+        let mut r128 = rhs;
+        let mut max_lhs: i128 = a128.iter().copied().filter(|&v| v > 0).sum();
+        for j in 0..6 {
+            let old_a = a128[j];
+            let (na, nr) = tighten_coeff(old_a, max_lhs, r128);
+            if old_a > 0 {
+                max_lhs -= old_a - na;
+            }
+            a128[j] = na;
+            r128 = nr;
+        }
+        for mask in 0..(1usize << 6) {
+            let old_lhs: i128 = (0..6)
+                .filter(|&j| (mask >> j) & 1 == 1)
+                .map(|j| coeffs[j] as i128)
+                .sum();
+            let new_lhs: i128 = (0..6)
+                .filter(|&j| (mask >> j) & 1 == 1)
+                .map(|j| a128[j])
+                .sum();
+            assert_eq!(old_lhs <= rhs, new_lhs <= r128);
+        }
     }
 
     for _ in 0..500 {
@@ -176,6 +241,14 @@ fn oracle() {
         let p_dot_b = prices[0] * rhs[0] + prices[1] * rhs[1] + prices[2] * rhs[2];
         let bnd = branch_bound(p_dot_b, &gains, &fixed);
         let f_bnd = branch_bound(p_dot_b, &z_gains, &fixed);
+        let target = bnd - (draw(15) as i128);
+        let fixes: [u8; 5] = core::array::from_fn(|j| {
+            if fixed[j] == 2 {
+                reduced_cost_fix(bnd, gains[j], target)
+            } else {
+                fixed[j]
+            }
+        });
         for mask in 0..(1usize << 5) {
             let x: [u8; 5] = core::array::from_fn(|j| ((mask >> j) & 1) as u8);
             if (0..5).any(|j| fixed[j] < 2 && fixed[j] != x[j]) {
@@ -189,6 +262,13 @@ fn oracle() {
                 let val: i128 = (0..5).map(|j| obj[j] * x[j] as i128).sum();
                 assert!(val <= bnd);
                 assert!(0 <= f_bnd);
+                if val >= target {
+                    for j in 0..5 {
+                        if fixes[j] < 2 {
+                            assert_eq!(x[j], fixes[j]);
+                        }
+                    }
+                }
             }
         }
     }

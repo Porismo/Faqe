@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Allocation-free 64-orbital Slater determinant excitation degree and Jordan-Wigner
-//! fermionic phase signs. See docs/algorithms/chemistry.md.
+//! Allocation-free 64-orbital Slater determinant excitation degree, Jordan-Wigner
+//! fermionic phase signs, and division-free Gosper combination enumeration (HAKMEM 175).
+//! See docs/algorithms/chemistry.md.
 
 /// Number of single-spin electron hops separating two orbital occupancy bitmasks, or
 /// `u32::MAX` if they do not preserve particle count.
@@ -38,4 +39,25 @@ pub fn double_phase(det: u64, from1: u32, from2: u32, to1: u32, to2: u32) -> i8 
     let mid = (det ^ (1u64 << from1)) | (1u64 << to1);
     let p2 = single_phase(mid, from2, to2);
     p1 * p2
+}
+
+/// Division-free Gosper's hack (HAKMEM Item 175, 1972): given a non-zero `k`-bit subset
+/// `mask <= limit` (where `limit = (1 << norb) - 1` or `u64::MAX` for `norb == 64`),
+/// returns the next larger `k`-bit integer `<= limit`, or `0` if `mask` is the last.
+pub fn next_combination(mask: u64, limit: u64) -> u64 {
+    if mask == 0 || mask >= limit {
+        return 0;
+    }
+    let tz = mask.trailing_zeros();
+    let c = 1u64 << tz;
+    let r = mask.wrapping_add(c);
+    if r == 0 || r > limit {
+        return 0;
+    }
+    let next = (((r ^ mask) >> 2) >> tz) | r;
+    if next > limit {
+        0
+    } else {
+        next
+    }
 }

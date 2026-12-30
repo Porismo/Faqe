@@ -3,7 +3,7 @@
 
 #[path = "../../src/faqe/native/kernels/chemistry.rs"]
 mod kernel;
-use kernel::{double_phase, excitation_degree, single_phase};
+use kernel::{double_phase, excitation_degree, next_combination, single_phase};
 
 #[cfg(kani)]
 #[kani::proof]
@@ -57,6 +57,31 @@ fn double_phase_symmetric_and_antisymmetric() {
     assert!(double_phase(det, from2, from1, to1, to2) == -p);
 }
 
+#[cfg(kani)]
+#[kani::proof]
+fn next_combination_exact_popcount_and_order() {
+    let mask = kani::any::<u8>() as u64;
+    let limit = 0xFFu64;
+    let next = next_combination(mask, limit);
+    if mask == 0 {
+        assert!(next == 0);
+    } else if next != 0 {
+        assert!(next > mask && next <= limit);
+        assert!(next.count_ones() == mask.count_ones());
+        // No integer strictly between mask and next has the same popcount.
+        let mid = kani::any::<u8>() as u64;
+        if mid > mask && mid < next {
+            assert!(mid.count_ones() != mask.count_ones());
+        }
+    } else {
+        // Every strictly larger value <= limit has a different popcount.
+        let higher = kani::any::<u8>() as u64;
+        if higher > mask && higher <= limit {
+            assert!(higher.count_ones() != mask.count_ones());
+        }
+    }
+}
+
 #[cfg(test)]
 fn jw_annihilate(det: u64, orb: u32) -> (u64, i8) {
     assert!((det >> orb) & 1 == 1);
@@ -87,6 +112,24 @@ fn oracle() {
     assert_eq!(excitation_degree(0b1101, 0b1101), 0);
     assert_eq!(single_phase(0b101, 2, 2), 1);
 
+    // Exhaustive check of Gosper next_combination across all 10-bit subsets of size 4 (C(10,4)=210).
+    let limit = (1u64 << 10) - 1;
+    let mut cur = (1u64 << 4) - 1;
+    let mut cnt = 0usize;
+    while cur != 0 {
+        assert_eq!(cur.count_ones(), 4);
+        cnt += 1;
+        let nxt = next_combination(cur, limit);
+        if nxt != 0 {
+            assert!(nxt > cur);
+            for mid in (cur + 1)..nxt {
+                assert_ne!(mid.count_ones(), 4);
+            }
+        }
+        cur = nxt;
+    }
+    assert_eq!(cnt, 210);
+
     let mut state = 1337u64;
     let mut next_u64 = || {
         state = state
@@ -116,14 +159,12 @@ fn oracle() {
         while to2 == to1 || (det >> to2) & 1 == 1 {
             to2 = (to2 + 1) % 64;
         }
-        // Check single excitation against explicit Jordan-Wigner a^dagger_{to1} a_{from1}
         let (d1, s1) = jw_annihilate(det, from1);
         let (d2, s2) = jw_create(d1, to1);
         assert_eq!(single_phase(det, from1, to1), s1 * s2);
         assert_eq!(single_phase(d2, to1, from1), s1 * s2);
         assert_eq!(excitation_degree(det, d2), 1);
 
-        // Check double excitation against explicit Jordan-Wigner a^dagger_{to1} a^dagger_{to2} a_{from2} a_{from1}
         let (e1, p1) = jw_annihilate(det, from1);
         let (e2, p2) = jw_annihilate(e1, from2);
         let (e3, p3) = jw_create(e2, to2);
