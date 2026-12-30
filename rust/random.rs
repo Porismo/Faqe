@@ -52,13 +52,45 @@ impl Pcg {
     pub fn uniform(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1u64 << 53) as f64
     }
-    pub fn pool(&mut self, n: usize) -> usize {
-        let x = self.high.take().unwrap_or_else(|| {
+    fn next_u32(&mut self) -> u32 {
+        self.high.take().unwrap_or_else(|| {
             let v = self.next();
             self.high = Some((v >> 32) as u32);
             v as u32
-        });
-        (x >> (32 - n.ilog2())) as usize
+        })
+    }
+    pub fn pool(&mut self, n: usize) -> usize {
+        (self.next_u32() >> (32 - n.ilog2())) as usize
+    }
+    // NumPy's Generator.shuffle calls random_interval: bitmask rejection using
+    // buffered next_uint32 for bounds <= u32::MAX and next_uint64 otherwise.
+    fn interval(&mut self, max: u64) -> u64 {
+        if max == 0 {
+            return 0;
+        }
+        if max <= u32::MAX as u64 {
+            let max = max as u32;
+            let mask = u32::MAX >> max.leading_zeros();
+            loop {
+                let value = self.next_u32() & mask;
+                if value <= max {
+                    return u64::from(value);
+                }
+            }
+        }
+        let mask = u64::MAX >> max.leading_zeros();
+        loop {
+            let value = self.next() & mask;
+            if value <= max {
+                return value;
+            }
+        }
+    }
+    pub fn shuffle<T>(&mut self, values: &mut [T]) {
+        for i in (1..values.len()).rev() {
+            let j = self.interval(i as u64) as usize;
+            values.swap(i, j);
+        }
     }
 }
 pub struct Mt {

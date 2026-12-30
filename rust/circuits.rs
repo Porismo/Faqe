@@ -281,7 +281,7 @@ pub fn solve(
     let (words, stats) = match family {
         "pairs" | "cycle" => {
             ensure!(
-                n % 2 == 0 && (family != "cycle" || n >= 4),
+                n.is_multiple_of(2) && (family != "cycle" || n >= 4),
                 "invalid pair/cycle width"
             );
             if cells >= 5 * (n / 2) + 8 {
@@ -339,16 +339,16 @@ pub fn solve(
             }
         }
         "clique" => {
-            let free = if n % 2 == 0 { 1 } else { n - 1 };
+            let free = if n.is_multiple_of(2) { 1 } else { n - 1 };
             let words = (0..shots)
                 .map(|_| {
                     let mut v = r.int(free as u32);
-                    if n % 2 == 0 {
+                    if n.is_multiple_of(2) {
                         if !v.is_zero() {
                             v = (U::one() << n) - 1u32
                         }
                     } else {
-                        v.set_bit(n as u64 - 1, v.count_ones() % 2 == 0)
+                        v.set_bit(n as u64 - 1, v.count_ones().is_multiple_of(2))
                     }
                     v
                 })

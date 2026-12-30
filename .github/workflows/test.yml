@@ -30,11 +30,14 @@ jobs:
       - name: Test the Rust crate and run the standalone examples
         run: |
           cargo fmt --all --check
+          cargo clippy --all-targets --locked -- -D warnings
           cargo test --release --locked
           cargo build --release --locked
           mkdir -p "$RUNNER_TEMP/empty"
           cd "$RUNNER_TEMP/empty"
           PATH="$PWD" "$GITHUB_WORKSPACE/target/release/faqe" example > examples.json
+          printf '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' \
+            | PATH="$PWD" "$GITHUB_WORKSPACE/target/release/faqe-mcp" | grep -q '"id":1'
       - name: Check out the frozen Python verifier
         uses: actions/checkout@v5
         with:
@@ -95,15 +98,19 @@ jobs:
       - name: Build and verify the standalone executables
         run: |
           cargo fmt --all --check
+          cargo clippy --all-targets --locked -- -D warnings
           cargo test --release --locked
           cargo build --release --locked
           cargo build --release --locked --example rcs-audit
+          echo "FAQE_VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/empty"
           cd "$RUNNER_TEMP/empty"
           PATH="$PWD" "$GITHUB_WORKSPACE/target/release/faqe" example > examples.json
+          printf '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' \
+            | PATH="$PWD" "$GITHUB_WORKSPACE/target/release/faqe-mcp" | grep -q '"id":1'
       - uses: actions/upload-artifact@v4
         with:
-          name: faqe-0.3.8-${{ matrix.os }}
+          name: faqe-${{ env.FAQE_VERSION }}-${{ matrix.os }}
           path: |
             target/release/faqe
             target/release/faqe-mcp

@@ -18,16 +18,31 @@ const HEATS: usize = 256;
 // The neighbors of all vertices in one list, and where each vertex starts in it. Weights
 // become integers below 2^44 that keep the ratios. No sum of 100,000 of them reaches 2^61.
 fn links(n: usize, edges: &[Edge]) -> (Vec<usize>, Vec<Link>) {
-    let parts = edges.iter().filter(|e| e.2 != 0.);
-    let parts: Vec<_> = parts.map(|e| (e.0, e.1, e.2.integer_decode())).collect();
+    // Normalize subnormal mantissas to 53 bits so tiny weights keep their ratios
+    // instead of shifting down to zero.
+    let parts: Vec<_> = edges
+        .iter()
+        .filter(|e| e.2 != 0.)
+        .map(|&(u, v, w)| {
+            let (mantissa, exponent, sign) = w.integer_decode();
+            let lead = mantissa.leading_zeros() - 11;
+            (
+                u,
+                v,
+                (mantissa << lead, i32::from(exponent) - lead as i32, sign),
+            )
+        })
+        .collect();
     let top = parts.iter().map(|p| p.2 .1).max().unwrap_or(0);
     let mut near = vec![vec![]; n];
     for (u, v, (mantissa, exponent, sign)) in parts {
-        // A mantissa has 53 bits.
-        let shift = 9 + i32::from(top) - i32::from(exponent);
+        // A normalized mantissa has 53 bits.
+        let shift = 9 + top - exponent;
         let w = mantissa.checked_shr(shift as u32).unwrap_or(0) as i64 * i64::from(sign);
-        near[u].push((v as u32, w));
-        near[v].push((u as u32, w));
+        if w != 0 {
+            near[u].push((v as u32, w));
+            near[v].push((u as u32, w));
+        }
     }
     let mut start = vec![0];
     for row in &near {
@@ -40,6 +55,9 @@ fn links(n: usize, edges: &[Edge]) -> (Vec<usize>, Vec<Link>) {
 // time. Multiplication and square roots round alike on every machine, powers may not.
 fn heats(rows: impl Iterator<Item = f64>) -> Vec<f64> {
     let mut squares: Vec<f64> = rows.filter(|&s| s > 0.).collect();
+    if squares.is_empty() {
+        return vec![];
+    }
     squares.sort_unstable_by(f64::total_cmp);
     let typical = (squares.iter().sum::<f64>() / squares.len() as f64).sqrt();
     // One vertex in ten is held more weakly than this and settles later.
@@ -164,5 +182,27 @@ mod tests {
             cuts,
             [926513.5714285715, 927545.0000000005, 924638.8571428575]
         );
+    }
+
+    // Subnormal weights must keep their ratios instead of shifting down to zero.
+    #[test]
+    fn subnormal_weights() {
+        for w in [f64::from_bits(1), 1e-322, -1e-320] {
+            let edges: Vec<Edge> = (0..24)
+                .flat_map(|i| (0..i).map(move |j| (i, j, w)))
+                .collect();
+            let mut found = vec![0; 24];
+            cut(24, &edges, 7, &mut found);
+            let expected = if w > 0. { 144. * w } else { 0. };
+            assert_eq!(weight(&edges, &found), expected);
+        }
+        // Extreme dynamic range: the tiny edge rounds to zero in integer space without panicking.
+        let mut edges: Vec<Edge> = (0..24)
+            .flat_map(|i| (0..i).map(move |j| (i, j, f64::from_bits(1))))
+            .collect();
+        edges[0].2 = 1e100;
+        let mut found = vec![0; 24];
+        cut(24, &edges, 7, &mut found);
+        assert!(weight(&edges, &found) >= 1e100);
     }
 }

@@ -3,22 +3,48 @@ use crate::{benchmark, catalog, example, judge, solve, TASKS};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, Read, Write};
+use std::sync::OnceLock;
 
 fn tools() -> Value {
-    let mut tasks = TASKS.to_vec();
-    tasks.push("discovery");
-    let mut request = catalog()["schema"].take();
-    let defs = request.as_object_mut().unwrap().remove("$defs").unwrap();
-    let judged =
-        ["Cut", "Independent", "Pack"].map(|name| json!({"$ref":format!("#/$defs/{name}")}));
-    let rules = json!({"Cut":defs["Cut"],"Independent":defs["Independent"],"Pack":defs["Pack"]});
-    json!({"tools":[
-        {"name":"catalog","description":"Request schema and eleven runnable examples","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"name":"example","description":"Run an offline example","inputSchema":{"type":"object","properties":{"task":{"enum":TASKS,"type":"string"}},"required":["task"],"additionalProperties":false}},
-        {"name":"solve","description":"Run a supplied FAQE instance","inputSchema":{"type":"object","$defs":defs,"properties":{"request":request},"required":["request"],"additionalProperties":false}},
-        {"name":"judge","description":"Rule on a claimed answer to a maxcut, independent_set or knapsack request: best_possible, beaten, impossible, invalid or open","inputSchema":{"type":"object","$defs":rules,"properties":{"request":{"oneOf":judged},"claim":{"type":"object","description":"An answer in the form that solve returns, its value or both","properties":{"answer":{"type":"array","items":{"type":"integer"}},"value":{"type":"number"}},"minProperties":1,"additionalProperties":false}},"required":["request","claim"],"additionalProperties":false}},
-        {"name":"benchmark","description":"Compare against pinned benchmarks. Some datasets download on first use.","inputSchema":{"type":"object","properties":{"task":{"type":"string","enum":tasks},"width":{"type":["integer","null"]},"backend":{"enum":["auto","fresh"]}},"required":["task"],"additionalProperties":false}}
-    ]})
+    static TOOLS: OnceLock<Value> = OnceLock::new();
+    TOOLS
+        .get_or_init(|| {
+            let mut tasks = TASKS.to_vec();
+            tasks.push("discovery");
+            let mut request = catalog()["schema"].take();
+            let defs = request.as_object_mut().unwrap().remove("$defs").unwrap();
+            let judged = [
+                "Cut",
+                "Independent",
+                "Pack",
+                "Qubo",
+                "Ilp",
+                "Sat",
+                "Chemistry",
+                "Hamiltonian",
+            ]
+            .map(|name| json!({"$ref":format!("#/$defs/{name}")}));
+            let rules = json!({
+                "Cut": defs["Cut"],
+                "Independent": defs["Independent"],
+                "Pack": defs["Pack"],
+                "Qubo": defs["Qubo"],
+                "Ilp": defs["Ilp"],
+                "IlpConstraint": defs["IlpConstraint"],
+                "Sat": defs["Sat"],
+                "Chemistry": defs["Chemistry"],
+                "Hamiltonian": defs["Hamiltonian"],
+                "PauliTerm": defs["PauliTerm"],
+            });
+            json!({"tools":[
+                {"name":"catalog","description":"Request schema and seventeen runnable examples","inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+                {"name":"example","description":"Run an offline example","inputSchema":{"type":"object","properties":{"task":{"enum":TASKS,"type":"string"}},"required":["task"],"additionalProperties":false}},
+                {"name":"solve","description":"Run a supplied FAQE instance","inputSchema":{"type":"object","$defs":defs,"properties":{"request":request},"required":["request"],"additionalProperties":false}},
+                {"name":"judge","description":"Rule on a claimed answer or value to a maxcut, independent_set, knapsack, qubo, ilp, sat (MaxSAT), chemistry or hamiltonian request: best_possible, beaten, impossible, invalid or open","inputSchema":{"type":"object","$defs":rules,"properties":{"request":{"oneOf":judged},"claim":{"type":"object","description":"An answer in the form that solve returns, its value or both","properties":{"answer":{"type":"array","items":{"type":"integer"}},"value":{"type":"number"}},"minProperties":1,"additionalProperties":false}},"required":["request","claim"],"additionalProperties":false}},
+                {"name":"benchmark","description":"Compare against pinned benchmarks. Some datasets download on first use.","inputSchema":{"type":"object","properties":{"task":{"type":"string","enum":tasks},"width":{"type":["integer","null"]},"backend":{"enum":["auto","fresh"]}},"required":["task"],"additionalProperties":false}}
+            ]})
+        })
+        .clone()
 }
 fn call(p: &Value) -> Result<Value> {
     let a = &p["arguments"];
@@ -44,10 +70,15 @@ fn handle(v: Value) -> Option<Value> {
     let id = v.get("id")?;
     let result = match v["method"].as_str() {
         Some("initialize") => {
-            let version = match v["params"]["protocolVersion"].as_str() {
-                Some(s @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")) => s,
-                _ => "2025-06-18",
-            };
+            let version = v["params"]["protocolVersion"]
+                .as_str()
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
+                    )
+                })
+                .unwrap_or("2025-06-18");
             json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"faqe","version":env!("CARGO_PKG_VERSION")}})
         }
         Some("ping") => json!({}),

@@ -422,3 +422,151 @@ def test_command(tmp_path):
             1,
             "Not proven: these files are not a request and its answer\n",
         )
+
+
+def test_qubo_and_dual_bound():
+    # Exact elimination_order on QUBO (max and min)
+    req_max = dict(
+        task="qubo",
+        n=3,
+        constant=1.0,
+        linear=[[0, 2.0], [1, 3.0], [2, 1.0]],
+        quadratic=[[0, 1, -4.0], [1, 2, 2.0]],
+        sense="max",
+    )
+    # Optimal is [0, 1, 1] -> 1 + 3 + 1 + 2 = 7.0
+    ans_exact = dict(
+        best=7.0,
+        bound=7.0,
+        answer=[0, 1, 1],
+        proof=dict(elimination_order=[0, 1, 2]),
+    )
+    assert check(req_max, ans_exact)
+    assert not accepts(req_max, ans_exact | dict(best=6.0, bound=6.0, answer=[0, 1, 0]))
+
+    # Certified dual_bound with non-zero gap still proves impossible in judge!
+    # With zero messages: ceilings are 0 + 2 = 2, rem = [2, 3, 1] -> upper = 1 + 2 + 6 = 9.0
+    ans_dual = dict(
+        best=7.0,
+        bound=9.0,
+        answer=[0, 1, 1],
+        proof=dict(dual_bound=dict(messages=[])),
+    )
+    assert check(req_max, ans_dual)
+    assert not accepts(req_max, ans_dual | dict(bound=8.5))
+    case = dict(request=req_max, claim=dict(value=10.0))
+    assert check(case, ans_dual | dict(verdict="impossible"))
+    assert not accepts(
+        dict(request=req_max, claim=dict(value=8.0)),
+        ans_dual | dict(verdict="impossible"),
+    )
+
+    # Min sense with higher-order PUBO exhaustive proof
+    req_pubo = dict(
+        task="qubo",
+        n=3,
+        linear=[[0, -1.0], [1, -1.0], [2, -1.0]],
+        terms=[[[0, 1, 2], 5.0]],
+        sense="min",
+    )
+    ans_pubo = dict(
+        best=-2.0, bound=-2.0, answer=[1, 1, 0], proof=dict(exhaustive=True)
+    )
+    assert check(req_pubo, ans_pubo)
+    assert not accepts(
+        req_pubo, ans_pubo | dict(best=-1.0, bound=-1.0, answer=[1, 0, 0])
+    )
+
+
+def test_ilp_proofs():
+    # Signed equality + Farkas infeasibility
+    req_inf = dict(
+        task="ilp",
+        n=2,
+        objective=[1, 1],
+        constraints=[
+            dict(coeffs=[[0, 1], [1, 1]], op=">=", rhs=2),
+            dict(coeffs=[[0, 1], [1, 1]], op="<=", rhs=1),
+        ],
+        sense="max",
+    )
+    ans_inf = dict(
+        status="infeasible",
+        best=None,
+        bound=None,
+        answer=None,
+        proof=dict(farkas=[1.0, 1.0]),
+    )
+    assert check(req_inf, ans_inf)
+    assert not accepts(req_inf, ans_inf | dict(proof=dict(farkas=[0.0, 0.0])))
+    assert check(
+        dict(request=req_inf, claim=dict(value=1)),
+        dict(
+            best=None,
+            bound=None,
+            answer=None,
+            proof=dict(farkas=[1.0, 1.0]),
+            verdict="impossible",
+        ),
+    )
+
+    # Optimal with bound_prices (zero duality gap) and exact prices
+    req_opt = dict(
+        task="ilp",
+        n=2,
+        objective=[4, 3],
+        constraints=[dict(coeffs=[[0, 1], [1, 1]], op="<=", rhs=1)],
+        sense="max",
+    )
+    ans_bp = dict(
+        status="optimal",
+        best=4,
+        bound=4,
+        answer=[1, 0],
+        proof=dict(bound_prices=[4.0]),
+    )
+    assert check(req_opt, ans_bp)
+    assert not accepts(req_opt, ans_bp | dict(bound=3, best=3, answer=[0, 1]))
+    assert check(req_opt, ans_bp | dict(proof=dict(prices=[4.0])))
+
+
+def test_sat_rup_and_maxsat():
+    # Decision SAT & RUP UNSAT
+    req_unsat = dict(task="sat", n=2, clauses=[[1], [-1, 2], [-2]])
+    assert check(
+        req_unsat,
+        dict(status="unsat", assignment=None, proof=dict(rup=[[]])),
+    )
+    req_sat = dict(task="sat", n=2, clauses=[[1, 2], [-1, 2]])
+    assert check(req_sat, dict(status="sat", assignment=[0, 1], proof=None))
+    assert not accepts(
+        req_sat,
+        dict(status="unsat", assignment=None, proof=dict(rup=[[]])),
+    )
+
+    # Overlapping-core Weighted MaxSAT verified by cascade-core RUP
+    req_ms = dict(
+        task="sat",
+        n=3,
+        clauses=[[-1, -2], [-1, -3], [-2, -3]],
+        soft=[[[1], 5], [[2], 4], [[3], 3]],
+    )
+    # Core 1: [-1, -2] (weight 4, fresh_start=4 -> hi=4, lo=5); Core 2: [5, -3] (weight 3, fresh_start=6)
+    ans_ms = dict(
+        status="optimal",
+        best=5,
+        bound=5,
+        assignment=[1, 0, 0],
+        proof=dict(
+            cores=[
+                dict(core=[-1, -2], weight=4, fresh_start=4, rup=[[-1, -2], []]),
+                dict(core=[5, -3], weight=3, fresh_start=6, rup=[[5, -3], []]),
+            ]
+        ),
+    )
+    assert check(req_ms, ans_ms)
+    # Forging an unsupported core weight must fail!
+    bad_cores = [
+        dict(core=[-1, -2], weight=5, fresh_start=4, rup=[[-1, -2], []]),
+    ]
+    assert not accepts(req_ms, ans_ms | dict(proof=dict(cores=bad_cores)))

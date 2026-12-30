@@ -14,7 +14,7 @@ fn ones(x: &U) -> impl Iterator<Item = usize> + '_ {
     })
 }
 fn parity(a: &U, b: &U) -> bool {
-    (a & b).count_ones() % 2 != 0
+    !(a & b).count_ones().is_multiple_of(2)
 }
 fn phase(t: &[Z]) -> Option<Vec<i32>> {
     let mut a = t[0].clone();

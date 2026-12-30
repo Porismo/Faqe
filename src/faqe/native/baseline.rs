@@ -298,15 +298,8 @@ fn check(n: usize, edges: &[Edge], out: &ResultSet) {
         .sum();
     assert!((cut - out.best).abs() < 1e-8);
 }
-fn fill(
-    n: usize,
-    edges: &[Edge],
-    mut rng: &mut Rng,
-    budget: usize,
-    method: &str,
-    bits: &mut [u64],
-) {
-    let batches = (budget + 63) / 64;
+fn fill(n: usize, edges: &[Edge], rng: &mut Rng, budget: usize, method: &str, bits: &mut [u64]) {
+    let batches = budget.div_ceil(64);
     let mut order = vec![];
     let mut ties = vec![];
     if method != "random" {
@@ -353,7 +346,7 @@ fn fill(
                 }
                 gates = compile(n, edges, &order, method == "tree");
             }
-            sample(&gates, x, &mut rng);
+            sample(&gates, x, rng);
         }
     }
 }
@@ -366,7 +359,7 @@ pub(crate) fn proposals(
     random: bool,
 ) -> Vec<u64> {
     let graph: Vec<_> = edges.iter().map(|&(u, v, w)| Edge { u, v, w }).collect();
-    let mut bits = vec![0; n * ((shots + 63) / 64)];
+    let mut bits = vec![0; n * shots.div_ceil(64)];
     fill(
         n,
         &graph,
@@ -387,7 +380,7 @@ fn solve(
 ) -> (ResultSet, u128, Option<(ResultSet, u128)>) {
     let start = Instant::now();
     let mut rng = Rng(seed);
-    let batches = (budget + 63) / 64;
+    let batches = budget.div_ceil(64);
     let empty = || ResultSet {
         bits: vec![0; n * batches],
         best: f64::NEG_INFINITY,

@@ -5,7 +5,7 @@
 #[allow(dead_code)]
 #[path = "baseline.rs"]
 pub(crate) mod engine;
-#[allow(dead_code)]
+#[allow(dead_code, clippy::manual_isolate_lowest_one)]
 #[path = "kernels/independent_set.rs"]
 pub(crate) mod independent_set;
 
@@ -27,7 +27,8 @@ fn valid(a: Mask, b: Mask) -> bool {
     }
     true
 }
-fn adj(a: Mask) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+type Pairs = Vec<(usize, usize)>;
+fn adj(a: Mask) -> (Pairs, Pairs) {
     let mut sites = vec![];
     let mut edges = vec![];
     let mut ids = [[0; 11]; 18];
@@ -43,9 +44,14 @@ fn adj(a: Mask) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
                 edges.push((ids[c][r - 1], i));
             }
             if c > 0 {
-                for h in r.saturating_sub(1)..=(r + 1).min(10) {
+                for (h, &id) in ids[c - 1]
+                    .iter()
+                    .enumerate()
+                    .take((r + 1).min(10) + 1)
+                    .skip(r.saturating_sub(1))
+                {
                     if a[c - 1] >> h & 1 != 0 {
-                        edges.push((ids[c - 1][h], i));
+                        edges.push((id, i));
                     }
                 }
             }
@@ -129,7 +135,7 @@ pub(crate) fn compare(
     patterns: &Patterns,
     mut record: impl FnMut(u32, u32, u32, u32),
 ) {
-    for (j, p) in data.chunks_exact(72).enumerate() {
+    for (j, p) in data.as_chunks::<72>().0.iter().enumerate() {
         let a = bits(p);
         if count(a) == 0 {
             continue;
@@ -148,7 +154,7 @@ fn main() {
         let mut totals = [0u64; 3];
         for i in 1..=45 {
             let data = std::fs::read(format!("compact/{i}.bin")).unwrap();
-            for (j, p) in data.chunks_exact(72).enumerate() {
+            for (j, p) in data.as_chunks::<72>().0.iter().enumerate() {
                 let a = bits(p);
                 if count(a) == 0 {
                     continue;
@@ -171,7 +177,7 @@ fn main() {
         let mut cases = 0u64;
         for i in 1..=45 {
             let data = std::fs::read(format!("compact/{i}.bin")).unwrap();
-            for p in data.chunks_exact(72) {
+            for p in data.as_chunks::<72>().0 {
                 let a = bits(p);
                 if count(a) > 0 {
                     total += optimum(a, &patterns) as u64;
@@ -187,7 +193,7 @@ fn main() {
     for i in 1..=45 {
         let data = std::fs::read(format!("compact/{i}.bin")).unwrap();
         assert_eq!(data.len() % 72, 0);
-        for (j, p) in data.chunks_exact(72).enumerate() {
+        for (j, p) in data.as_chunks::<72>().0.iter().enumerate() {
             let a = bits(p);
             if count(a) == 0 {
                 continue;
