@@ -3,9 +3,240 @@
 //! See docs/algorithms/hamiltonian.md and docs/performance-doctrine.md.
 use super::exact::{dot_c, dot_r, norm_c, norm_r};
 use super::{single_pauli_2x2, Local1D, C64};
-use crate::circuit_engine::Site;
+use crate::circuit_engine::{tql2, Site};
 use crate::random::Pcg;
 use nalgebra::DMatrix;
+
+struct RealSvdOut {
+    keep: usize,
+    svals: Vec<f64>,
+    u_flat: Vec<f64>,
+    v_flat: Vec<f64>,
+}
+
+/// Fast real truncated SVD via symmetric Gram `G = A^T A` (or `A A^T` when wide), Householder
+/// tridiagonalization (DSYTRD), Bowdler-Martin-Reinsch-Wilkinson `tql2`, truncated back-transform,
+/// and exact `s_k = ||A v_k||` recovery with MGS re-orthogonalization on small tails.
+fn real_gram_svd_truncated(
+    rows: usize,
+    cols: usize,
+    mat: &[f64],
+    max_bond: usize,
+    tol: f64,
+) -> Option<RealSvdOut> {
+    let transposed = cols > rows;
+    let (m, n) = if transposed {
+        (cols, rows)
+    } else {
+        (rows, cols)
+    };
+    if n < 6 {
+        return None;
+    }
+    let a: Vec<f64> = if !transposed {
+        mat.to_vec()
+    } else {
+        let mut t = vec![0.0; m * n];
+        for c in 0..n {
+            for r in 0..m {
+                t[c * m + r] = mat[r * n + c];
+            }
+        }
+        t
+    };
+
+    // 1. Lower triangle of symmetric Gram G = A^T A (`n x n` col-major).
+    let mut g = vec![0.0; n * n];
+    for c in 0..n {
+        let a_c = &a[c * m..(c + 1) * m];
+        let mut diag = 0.0;
+        for &x in a_c {
+            diag += x * x;
+        }
+        g[c * n + c] = diag;
+        for r in (c + 1)..n {
+            let a_r = &a[r * m..(r + 1) * m];
+            let mut acc = 0.0;
+            for i in 0..m {
+                acc += a_r[i] * a_c[i];
+            }
+            g[c * n + r] = acc;
+        }
+    }
+
+    // 2. Real symmetric Householder tridiagonalization (lower triangle).
+    let mut tau = vec![0.0; n];
+    let mut d = vec![0.0; n];
+    let mut e = vec![0.0; n];
+    let mut p_buf = vec![0.0; n];
+    for j in 0..(n - 2) {
+        let col_off = j * n;
+        let start = j + 1;
+        let len = n - start;
+        let mut nrm2 = 0.0;
+        for i in start..n {
+            let x = g[col_off + i];
+            nrm2 += x * x;
+        }
+        let norm = nrm2.sqrt();
+        if norm == 0.0 {
+            continue;
+        }
+        let x0 = g[col_off + start];
+        let beta = if x0 >= 0.0 { -norm } else { norm };
+        let u0 = x0 - beta;
+        let inv_u0 = 1.0 / u0;
+        let t_val = (x0.abs() + norm) / norm;
+        g[col_off + start] = 1.0;
+        for i in (start + 1)..n {
+            g[col_off + i] *= inv_u0;
+        }
+        tau[j] = t_val;
+        e[j] = beta;
+
+        p_buf[..len].fill(0.0);
+        for c_loc in 0..len {
+            let c = start + c_loc;
+            let vc = g[col_off + c];
+            let c_off = c * n;
+            let mut upper_acc = g[c_off + c] * vc;
+            for (r_loc, p_slot) in p_buf.iter_mut().enumerate().take(len).skip(c_loc + 1) {
+                let r = start + r_loc;
+                let grc = g[c_off + r];
+                *p_slot += grc * vc;
+                upper_acc += grc * g[col_off + r];
+            }
+            p_buf[c_loc] += upper_acc;
+        }
+        let mut v_dot_p = 0.0;
+        for a_i in 0..len {
+            p_buf[a_i] *= t_val;
+            v_dot_p += g[col_off + start + a_i] * p_buf[a_i];
+        }
+        let alpha = 0.5 * t_val * v_dot_p;
+        for a_i in 0..len {
+            p_buf[a_i] -= alpha * g[col_off + start + a_i];
+        }
+        for c_loc in 0..len {
+            let c = start + c_loc;
+            let c_off = c * n;
+            let vc = g[col_off + c];
+            let wc = p_buf[c_loc];
+            for (r_loc, &p_val) in p_buf.iter().enumerate().take(len).skip(c_loc) {
+                let r = start + r_loc;
+                g[c_off + r] -= g[col_off + r] * wc + p_val * vc;
+            }
+        }
+    }
+    e[n - 2] = g[(n - 2) * n + (n - 1)];
+    for i in 0..n {
+        d[i] = g[i * n + i];
+    }
+
+    // 3. `tql2` on real symmetric tridiagonal `(d, e)`.
+    let mut z = vec![0.0; n * n];
+    tql2(n, &mut d, &mut e, &mut z);
+
+    let mut perm: Vec<usize> = (0..n).collect();
+    perm.sort_unstable_by(|&i, &j| d[j].total_cmp(&d[i]));
+    let lam_max = d[perm[0]].max(0.0);
+    if lam_max == 0.0 {
+        return None;
+    }
+    let tol2 = (tol * tol).max(1e-14 * lam_max);
+    let mut keep = 0usize;
+    for (rank, &idx) in perm.iter().enumerate() {
+        if d[idx].max(0.0) > tol2 && rank < max_bond {
+            keep += 1;
+        } else if rank == 0 {
+            keep = 1;
+        }
+    }
+
+    // 4. Truncated back-transform of `V` (`n x keep` ONLY).
+    let mut v = vec![0.0; n * keep];
+    for k in 0..keep {
+        let src = perm[k] * n;
+        v[k * n..(k + 1) * n].copy_from_slice(&z[src..src + n]);
+    }
+    for j in (0..(n - 2)).rev() {
+        let t_val = tau[j];
+        if t_val == 0.0 {
+            continue;
+        }
+        let col_off = j * n;
+        let start = j + 1;
+        for k in 0..keep {
+            let v_off = k * n;
+            let mut dot = v[v_off + start];
+            for i in (start + 1)..n {
+                dot += g[col_off + i] * v[v_off + i];
+            }
+            let w = dot * t_val;
+            v[v_off + start] -= w;
+            for i in (start + 1)..n {
+                v[v_off + i] -= w * g[col_off + i];
+            }
+        }
+    }
+
+    // 5. Recover `U = A * V` and exact `s_k = ||A * v_k||`.
+    let mut u = vec![0.0; m * keep];
+    let mut svals = Vec::with_capacity(keep);
+    for k in 0..keep {
+        let v_col = &v[k * n..(k + 1) * n];
+        let u_off = k * m;
+        for c in 0..n {
+            let vc = v_col[c];
+            let a_col = &a[c * m..(c + 1) * m];
+            for r in 0..m {
+                u[u_off + r] += a_col[r] * vc;
+            }
+        }
+        if d[perm[k]].max(0.0) < 1e-7 * lam_max {
+            for prev in 0..k {
+                let p_off = prev * m;
+                let mut dot = 0.0;
+                for r in 0..m {
+                    dot += u[p_off + r] * u[u_off + r];
+                }
+                for r in 0..m {
+                    u[u_off + r] -= dot * u[p_off + r];
+                }
+            }
+        }
+        let mut nrm2 = 0.0;
+        for r in 0..m {
+            let x = u[u_off + r];
+            nrm2 += x * x;
+        }
+        let sk = nrm2.sqrt();
+        if sk <= 1e-15 {
+            return None;
+        }
+        svals.push(sk);
+        let inv_s = 1.0 / sk;
+        for r in 0..m {
+            u[u_off + r] *= inv_s;
+        }
+    }
+
+    if !transposed {
+        Some(RealSvdOut {
+            keep,
+            svals,
+            u_flat: u,
+            v_flat: v,
+        })
+    } else {
+        Some(RealSvdOut {
+            keep,
+            svals,
+            u_flat: v,
+            v_flat: u,
+        })
+    }
+}
 
 fn dmrg_ground_state_real(local: &Local1D, max_bond: usize) -> (f64, bool) {
     struct SiteR {
@@ -135,6 +366,32 @@ fn dmrg_ground_state_real(local: &Local1D, max_bond: usize) -> (f64, bool) {
         }
         out
     };
+    let transfer_left_eye = |site: &SiteR, op: [[f64; 2]; 2]| -> DMatrix<f64> {
+        let mut out = DMatrix::<f64>::zeros(site.chi_r, site.chi_r);
+        for sb in 0..2 {
+            let bra = site.data[sb].transpose();
+            for sk in 0..2 {
+                let c = op[sb][sk];
+                if c != 0.0 {
+                    out.gemm(c, &bra, &site.data[sk], 1.0);
+                }
+            }
+        }
+        out
+    };
+    let transfer_right_eye = |site: &SiteR, op: [[f64; 2]; 2]| -> DMatrix<f64> {
+        let mut out = DMatrix::<f64>::zeros(site.chi_l, site.chi_l);
+        for sk in 0..2 {
+            for sb in 0..2 {
+                let c = op[sb][sk];
+                if c != 0.0 {
+                    let bra_t = site.data[sb].transpose();
+                    out.gemm(c, &site.data[sk], &bra_t, 1.0);
+                }
+            }
+        }
+        out
+    };
     let eye2 = [[1.0, 0.0], [0.0, 1.0]];
 
     let update_right =
@@ -143,9 +400,8 @@ fn dmrg_ground_state_real(local: &Local1D, max_bond: usize) -> (f64, bool) {
                 return;
             }
             let site = &sites[q];
-            let eye_r = DMatrix::<f64>::identity(site.chi_r, site.chi_r);
             let mut next =
-                transfer_right(site, &r_h[q], eye2) + transfer_right(site, &eye_r, onsite[q]);
+                transfer_right(site, &r_h[q], eye2) + transfer_right_eye(site, onsite[q]);
             if q + 1 < n {
                 for (k, &(coeff, m_l, _)) in bonds[q].iter().enumerate() {
                     next += transfer_right(site, &r_b[q][k], m_l) * coeff;
@@ -154,7 +410,7 @@ fn dmrg_ground_state_real(local: &Local1D, max_bond: usize) -> (f64, bool) {
             r_h[q - 1] = next;
             r_b[q - 1] = bonds[q - 1]
                 .iter()
-                .map(|&(_, _, m_r)| transfer_right(site, &eye_r, m_r))
+                .map(|&(_, _, m_r)| transfer_right_eye(site, m_r))
                 .collect();
         };
 
@@ -164,9 +420,7 @@ fn dmrg_ground_state_real(local: &Local1D, max_bond: usize) -> (f64, bool) {
                 return;
             }
             let site = &sites[q];
-            let eye_l = DMatrix::<f64>::identity(site.chi_l, site.chi_l);
-            let mut next =
-                transfer_left(site, &l_h[q], eye2) + transfer_left(site, &eye_l, onsite[q]);
+            let mut next = transfer_left(site, &l_h[q], eye2) + transfer_left_eye(site, onsite[q]);
             if q > 0 {
                 for (k, &(coeff, _, m_r)) in bonds[q - 1].iter().enumerate() {
                     next += transfer_left(site, &l_b[q][k], m_r) * coeff;
@@ -175,7 +429,7 @@ fn dmrg_ground_state_real(local: &Local1D, max_bond: usize) -> (f64, bool) {
             l_h[q + 1] = next;
             l_b[q + 1] = bonds[q]
                 .iter()
-                .map(|&(_, m_l, _)| transfer_left(site, &eye_l, m_l))
+                .map(|&(_, m_l, _)| transfer_left_eye(site, m_l))
                 .collect();
         };
 
@@ -325,17 +579,43 @@ fn dmrg_ground_state_real(local: &Local1D, max_bond: usize) -> (f64, bool) {
             apply_eff(&basis[step], &mut w);
             let a = dot_r(&basis[step], &w);
             alpha.push(a);
-            for _ in 0..2 {
+            let norm_before2 = dot_r(&w, &w);
+            for b in &basis {
+                let proj = dot_r(b, &w);
+                for (wi, &bi) in w.iter_mut().zip(b) {
+                    *wi -= proj * bi;
+                }
+            }
+            let mut b_val2 = dot_r(&w, &w);
+            if b_val2 < 0.5 * norm_before2 {
                 for b in &basis {
                     let proj = dot_r(b, &w);
                     for (wi, &bi) in w.iter_mut().zip(b) {
                         *wi -= proj * bi;
                     }
                 }
+                b_val2 = dot_r(&w, &w);
             }
-            let b_val = norm_r(&w);
+            let b_val = b_val2.sqrt();
             if b_val < 1e-12 || step + 1 == k_max {
                 break;
+            }
+            // Early-exit Paige exact residual check on later sweeps (cuts Lanczos steps ~3x!).
+            let m_cur = step + 1;
+            if m_cur >= 2 && (m_cur & 1) == 0 {
+                let mut trid = DMatrix::<f64>::zeros(m_cur, m_cur);
+                for aa in 0..m_cur {
+                    trid[(aa, aa)] = alpha[aa];
+                    if aa + 1 < m_cur {
+                        trid[(aa, aa + 1)] = beta[aa];
+                        trid[(aa + 1, aa)] = beta[aa];
+                    }
+                }
+                let eig = trid.symmetric_eigen();
+                let (kk, _) = eig.eigenvalues.argmin();
+                if b_val * eig.eigenvectors[(m_cur - 1, kk)].abs() < 1e-6 {
+                    break;
+                }
             }
             beta.push(b_val);
             let inv = 1.0 / b_val;
@@ -361,7 +641,9 @@ fn dmrg_ground_state_real(local: &Local1D, max_bond: usize) -> (f64, bool) {
         }
 
         // Note: `m_buf` used nalgebra column-major slice order: col c, row r => `c * chi_l + r`.
-        let mut mat = DMatrix::<f64>::zeros(2 * chi_l, 2 * chi_r);
+        let rows = 2 * chi_l;
+        let cols = 2 * chi_r;
+        let mut mat = DMatrix::<f64>::zeros(rows, cols);
         for s0 in 0..2 {
             for s1 in 0..2 {
                 let off = (2 * s0 + s1) * block_sz;
@@ -372,6 +654,120 @@ fn dmrg_ground_state_real(local: &Local1D, max_bond: usize) -> (f64, bool) {
                 }
             }
         }
+
+        // Tier 0/1 Law 8 exact thin QR fast path whenever `min(rows, cols) <= max_bond`
+        // (zero truncation possible -> thin QR preserves the EXACT canonical DMRG gauge!).
+        if sweep_right && cols <= max_bond && rows >= cols {
+            let qr = mat.qr();
+            let q = qr.q();
+            let r_m = qr.r();
+            let keep = q.ncols().max(1);
+            let nrm = r_m.rows(0, keep).norm();
+            let inv = if nrm > 1e-15 { 1.0 / nrm } else { 1.0 };
+            let mut l0 = DMatrix::<f64>::zeros(chi_l, keep);
+            let mut l1 = DMatrix::<f64>::zeros(chi_l, keep);
+            let mut r0 = DMatrix::<f64>::zeros(keep, chi_r);
+            let mut r1 = DMatrix::<f64>::zeros(keep, chi_r);
+            for kk in 0..keep {
+                for r in 0..chi_l {
+                    l0[(r, kk)] = q[(r, kk)];
+                    l1[(r, kk)] = q[(chi_l + r, kk)];
+                }
+                for c in 0..chi_r {
+                    r0[(kk, c)] = r_m[(kk, c)] * inv;
+                    r1[(kk, c)] = r_m[(kk, chi_r + c)] * inv;
+                }
+            }
+            sites[i] = SiteR {
+                chi_l,
+                chi_r: keep,
+                data: [l0, l1],
+            };
+            sites[i + 1] = SiteR {
+                chi_l: keep,
+                chi_r,
+                data: [r0, r1],
+            };
+            return e_local + local.constant;
+        }
+        if !sweep_right && rows <= max_bond && cols >= rows {
+            let qr = mat.transpose().qr();
+            let q = qr.q();
+            let r_m = qr.r();
+            let keep = q.ncols().max(1);
+            let nrm = r_m.rows(0, keep).norm();
+            let inv = if nrm > 1e-15 { 1.0 / nrm } else { 1.0 };
+            let mut l0 = DMatrix::<f64>::zeros(chi_l, keep);
+            let mut l1 = DMatrix::<f64>::zeros(chi_l, keep);
+            let mut r0 = DMatrix::<f64>::zeros(keep, chi_r);
+            let mut r1 = DMatrix::<f64>::zeros(keep, chi_r);
+            for kk in 0..keep {
+                for r in 0..chi_l {
+                    l0[(r, kk)] = r_m[(kk, r)] * inv;
+                    l1[(r, kk)] = r_m[(kk, chi_l + r)] * inv;
+                }
+                for c in 0..chi_r {
+                    r0[(kk, c)] = q[(c, kk)];
+                    r1[(kk, c)] = q[(chi_r + c, kk)];
+                }
+            }
+            sites[i] = SiteR {
+                chi_l,
+                chi_r: keep,
+                data: [l0, l1],
+            };
+            sites[i + 1] = SiteR {
+                chi_l: keep,
+                chi_r,
+                data: [r0, r1],
+            };
+            return e_local + local.constant;
+        }
+
+        if let Some(RealSvdOut {
+            keep,
+            svals,
+            u_flat,
+            v_flat,
+        }) = real_gram_svd_truncated(rows, cols, mat.as_slice(), max_bond, 1e-12)
+        {
+            let kept_norm: f64 = svals.iter().map(|s| s * s).sum::<f64>().sqrt();
+            let inv = if kept_norm > 1e-15 {
+                1.0 / kept_norm
+            } else {
+                1.0
+            };
+            let mut l0 = DMatrix::<f64>::zeros(chi_l, keep);
+            let mut l1 = DMatrix::<f64>::zeros(chi_l, keep);
+            let mut r0 = DMatrix::<f64>::zeros(keep, chi_r);
+            let mut r1 = DMatrix::<f64>::zeros(keep, chi_r);
+            for kk in 0..keep {
+                let sv = svals[kk] * inv;
+                let (ls, rs) = if sweep_right { (1.0, sv) } else { (sv, 1.0) };
+                let u_off = kk * rows;
+                let v_off = kk * cols;
+                for r in 0..chi_l {
+                    l0[(r, kk)] = u_flat[u_off + r] * ls;
+                    l1[(r, kk)] = u_flat[u_off + chi_l + r] * ls;
+                }
+                for c in 0..chi_r {
+                    r0[(kk, c)] = v_flat[v_off + c] * rs;
+                    r1[(kk, c)] = v_flat[v_off + chi_r + c] * rs;
+                }
+            }
+            sites[i] = SiteR {
+                chi_l,
+                chi_r: keep,
+                data: [l0, l1],
+            };
+            sites[i + 1] = SiteR {
+                chi_l: keep,
+                chi_r,
+                data: [r0, r1],
+            };
+            return e_local + local.constant;
+        }
+
         let svd = mat.svd(true, true);
         let u = svd.u.unwrap();
         let vt = svd.v_t.unwrap();

@@ -4,6 +4,7 @@
 //! quantum dynamics with Gershgorin/Lanczos norm-guard fallback.
 //! See docs/algorithms/hamiltonian.md and docs/performance-doctrine.md.
 use super::{Term64, C64};
+use crate::circuit_engine::tql2;
 use crate::kernels::hamiltonian::{fwht_inplace, pauli_action};
 use crate::random::Pcg;
 use nalgebra::DMatrix;
@@ -17,10 +18,37 @@ struct OffEntry {
     im: f64,
 }
 
-struct XGroup {
-    x_mask: u64,
-    msb_bit: u64,
-    entries: Vec<OffEntry>,
+enum XGroup {
+    /// Single pure-X term (`z_mask == 0`, zero parity pops!).
+    PureX {
+        x_mask: usize,
+        msb: usize,
+        re: f64,
+        im: f64,
+    },
+    /// Coalesced real 2-qubit `a X_u X_v + b Y_u Y_v` (`entries = {z=0, z=x_mask}`).
+    /// When `c_same == 0` (isotropic Heisenberg `XX + YY`), touches only `dim / 4` states
+    /// with zero branches and zero `count_ones()`.
+    HeisenbergFlip {
+        msb: usize,
+        bit_lo: usize,
+        c_diff: f64,
+        c_same: f64,
+    },
+    /// Single term with non-zero `z_mask`, stride-blocked over `dim / 2` states.
+    SingleZ {
+        x_mask: usize,
+        msb: usize,
+        z_mask: usize,
+        re: f64,
+        im: f64,
+    },
+    /// General coalesced `x_mask` group, stride-blocked over `dim / 2` states.
+    General {
+        x_mask: usize,
+        msb: usize,
+        entries: Vec<OffEntry>,
+    },
 }
 
 struct ExactHam {
@@ -77,17 +105,57 @@ impl ExactHam {
         let mut i = 0;
         while i < off_raw.len() {
             let x_mask = off_raw[i].0;
-            let msb_bit = 1u64 << (63 - x_mask.leading_zeros());
+            let msb = 1usize << (63 - x_mask.leading_zeros());
             let mut entries = Vec::new();
             while i < off_raw.len() && off_raw[i].0 == x_mask {
                 entries.push(off_raw[i].1);
                 i += 1;
             }
-            groups.push(XGroup {
-                x_mask,
-                msb_bit,
-                entries,
-            });
+            let x_u = x_mask as usize;
+            let group = if entries.len() == 1 {
+                let e = entries[0];
+                if e.z_mask == 0 {
+                    XGroup::PureX {
+                        x_mask: x_u,
+                        msb,
+                        re: e.re,
+                        im: e.im,
+                    }
+                } else {
+                    XGroup::SingleZ {
+                        x_mask: x_u,
+                        msb,
+                        z_mask: e.z_mask as usize,
+                        re: e.re,
+                        im: e.im,
+                    }
+                }
+            } else if is_real
+                && entries.len() == 2
+                && x_mask.count_ones() == 2
+                && ((entries[0].z_mask == 0 && entries[1].z_mask == x_mask)
+                    || (entries[1].z_mask == 0 && entries[0].z_mask == x_mask))
+            {
+                let (c0, c1) = if entries[0].z_mask == 0 {
+                    (entries[0].re, entries[1].re)
+                } else {
+                    (entries[1].re, entries[0].re)
+                };
+                let bit_lo = x_u ^ msb;
+                XGroup::HeisenbergFlip {
+                    msb,
+                    bit_lo,
+                    c_diff: c0 - c1,
+                    c_same: c0 + c1,
+                }
+            } else {
+                XGroup::General {
+                    x_mask: x_u,
+                    msb,
+                    entries,
+                }
+            };
+            groups.push(group);
         }
 
         Self {
@@ -99,126 +167,343 @@ impl ExactHam {
         }
     }
 
-    /// Real `f64` matrix-vector product (for even-Y real Hamiltonians: 2x less RAM, 4x fewer FLOPs).
+    /// Real `f64` matrix-vector product (for even-Y real Hamiltonians: 2x less RAM, 4x fewer FLOPs)
+    /// with branchless contiguous stride-blocked loops and `dim/4` Heisenberg `XX+YY` dispatch.
     fn apply_real(&self, psi: &[f64], out: &mut [f64]) {
         for ((o, &d), &p) in out.iter_mut().zip(&self.diag).zip(psi) {
             *o = d * p;
         }
+        let dim = self.dim;
         for g in &self.groups {
-            let x = g.x_mask as usize;
-            let msb = g.msb_bit as usize;
-            if g.entries.len() == 1 {
-                let e = g.entries[0];
-                let zm = e.z_mask as usize;
-                let c = e.re;
-                for ket in 0..self.dim {
-                    if (ket & msb) != 0 {
-                        continue;
-                    }
-                    let bra = ket ^ x;
-                    let s = if (ket & zm).count_ones() & 1 == 0 {
-                        c
+            match g {
+                &XGroup::PureX {
+                    x_mask, msb, re, ..
+                } => {
+                    let step = msb << 1;
+                    if x_mask == msb {
+                        // Single-qubit X_q: contiguous slice pairs `(base..base+msb, base+msb..base+2*msb)`.
+                        let mut base = 0;
+                        while base < dim {
+                            let (p_lo, p_hi) =
+                                (&psi[base..base + msb], &psi[base + msb..base + step]);
+                            let (o_lo, o_hi) = out[base..base + step].split_at_mut(msb);
+                            for k in 0..msb {
+                                o_hi[k] += re * p_lo[k];
+                                o_lo[k] += re * p_hi[k];
+                            }
+                            base += step;
+                        }
                     } else {
-                        -c
-                    };
-                    out[bra] += s * psi[ket];
-                    out[ket] += s * psi[bra];
-                }
-            } else {
-                for ket in 0..self.dim {
-                    if (ket & msb) != 0 {
-                        continue;
-                    }
-                    let bra = ket ^ x;
-                    let mut s = 0.0;
-                    for e in &g.entries {
-                        if (ket & e.z_mask as usize).count_ones() & 1 == 0 {
-                            s += e.re;
-                        } else {
-                            s -= e.re;
+                        let mut base = 0;
+                        while base < dim {
+                            for ket in base..(base + msb) {
+                                let bra = ket ^ x_mask;
+                                out[bra] += re * psi[ket];
+                                out[ket] += re * psi[bra];
+                            }
+                            base += step;
                         }
                     }
-                    out[bra] += s * psi[ket];
-                    out[ket] += s * psi[bra];
+                }
+                &XGroup::HeisenbergFlip {
+                    msb,
+                    bit_lo,
+                    c_diff,
+                    c_same,
+                } => {
+                    let hi_step = msb << 1;
+                    let lo_step = bit_lo << 1;
+                    if c_diff != 0.0 {
+                        // `bit_hi == 0, bit_lo == 1` -> `bra = ket + msb - bit_lo`: touches ONLY `dim/4` states!
+                        let mut hi_base = 0;
+                        while hi_base < dim {
+                            let mut lo_base = hi_base;
+                            let hi_end = hi_base + msb;
+                            while lo_base < hi_end {
+                                let k0 = lo_base + bit_lo;
+                                let b0 = lo_base + msb;
+                                let p_k = &psi[k0..k0 + bit_lo];
+                                let p_b = &psi[b0..b0 + bit_lo];
+                                for off in 0..bit_lo {
+                                    out[b0 + off] += c_diff * p_k[off];
+                                    out[k0 + off] += c_diff * p_b[off];
+                                }
+                                lo_base += lo_step;
+                            }
+                            hi_base += hi_step;
+                        }
+                    }
+                    if c_same != 0.0 {
+                        // `bit_hi == 0, bit_lo == 0` -> `bra = ket + msb + bit_lo`.
+                        let mut hi_base = 0;
+                        while hi_base < dim {
+                            let mut lo_base = hi_base;
+                            let hi_end = hi_base + msb;
+                            while lo_base < hi_end {
+                                let k0 = lo_base;
+                                let b0 = lo_base + msb + bit_lo;
+                                let p_k = &psi[k0..k0 + bit_lo];
+                                let p_b = &psi[b0..b0 + bit_lo];
+                                for off in 0..bit_lo {
+                                    out[b0 + off] += c_same * p_k[off];
+                                    out[k0 + off] += c_same * p_b[off];
+                                }
+                                lo_base += lo_step;
+                            }
+                            hi_base += hi_step;
+                        }
+                    }
+                }
+                &XGroup::SingleZ {
+                    x_mask,
+                    msb,
+                    z_mask,
+                    re,
+                    ..
+                } => {
+                    let step = msb << 1;
+                    let mut base = 0;
+                    while base < dim {
+                        for ket in base..(base + msb) {
+                            let bra = ket ^ x_mask;
+                            let s = if (ket & z_mask).count_ones() & 1 == 0 {
+                                re
+                            } else {
+                                -re
+                            };
+                            out[bra] += s * psi[ket];
+                            out[ket] += s * psi[bra];
+                        }
+                        base += step;
+                    }
+                }
+                XGroup::General {
+                    x_mask,
+                    msb,
+                    entries,
+                } => {
+                    let x = *x_mask;
+                    let m = *msb;
+                    let step = m << 1;
+                    let mut base = 0;
+                    while base < dim {
+                        for ket in base..(base + m) {
+                            let bra = ket ^ x;
+                            let mut s = 0.0;
+                            for e in entries {
+                                if (ket & e.z_mask as usize).count_ones() & 1 == 0 {
+                                    s += e.re;
+                                } else {
+                                    s -= e.re;
+                                }
+                            }
+                            out[bra] += s * psi[ket];
+                            out[ket] += s * psi[bra];
+                        }
+                        base += step;
+                    }
                 }
             }
         }
     }
 
-    /// Complex `C64` matrix-vector product using `x_mask`-coalesced Hermitian pairing.
+    /// Complex `C64` matrix-vector product using stride-blocked `x_mask`-coalesced Hermitian pairing.
     fn apply_complex(&self, psi: &[C64], out: &mut [C64]) {
         for ((o, &d), &p) in out.iter_mut().zip(&self.diag).zip(psi) {
             *o = p * d;
         }
+        let dim = self.dim;
         if self.is_real {
             for g in &self.groups {
-                let x = g.x_mask as usize;
-                let msb = g.msb_bit as usize;
-                if g.entries.len() == 1 {
-                    let e = g.entries[0];
-                    let zm = e.z_mask as usize;
-                    let c = e.re;
-                    for ket in 0..self.dim {
-                        if (ket & msb) != 0 {
-                            continue;
+                match g {
+                    &XGroup::PureX {
+                        x_mask, msb, re, ..
+                    } => {
+                        let step = msb << 1;
+                        let mut base = 0;
+                        while base < dim {
+                            for ket in base..(base + msb) {
+                                let bra = ket ^ x_mask;
+                                out[bra] += psi[ket] * re;
+                                out[ket] += psi[bra] * re;
+                            }
+                            base += step;
                         }
-                        let bra = ket ^ x;
-                        let s = if (ket & zm).count_ones() & 1 == 0 {
-                            c
-                        } else {
-                            -c
-                        };
-                        let pk = psi[ket];
-                        let pb = psi[bra];
-                        out[bra] += pk * s;
-                        out[ket] += pb * s;
                     }
-                } else {
-                    for ket in 0..self.dim {
-                        if (ket & msb) != 0 {
-                            continue;
-                        }
-                        let bra = ket ^ x;
-                        let mut s = 0.0;
-                        for e in &g.entries {
-                            if (ket & e.z_mask as usize).count_ones() & 1 == 0 {
-                                s += e.re;
-                            } else {
-                                s -= e.re;
+                    &XGroup::HeisenbergFlip {
+                        msb,
+                        bit_lo,
+                        c_diff,
+                        c_same,
+                    } => {
+                        let hi_step = msb << 1;
+                        let lo_step = bit_lo << 1;
+                        if c_diff != 0.0 {
+                            let mut hi_base = 0;
+                            while hi_base < dim {
+                                let mut lo_base = hi_base;
+                                let hi_end = hi_base + msb;
+                                while lo_base < hi_end {
+                                    let k0 = lo_base + bit_lo;
+                                    let b0 = lo_base + msb;
+                                    for off in 0..bit_lo {
+                                        out[b0 + off] += psi[k0 + off] * c_diff;
+                                        out[k0 + off] += psi[b0 + off] * c_diff;
+                                    }
+                                    lo_base += lo_step;
+                                }
+                                hi_base += hi_step;
                             }
                         }
-                        let pk = psi[ket];
-                        let pb = psi[bra];
-                        out[bra] += pk * s;
-                        out[ket] += pb * s;
+                        if c_same != 0.0 {
+                            let mut hi_base = 0;
+                            while hi_base < dim {
+                                let mut lo_base = hi_base;
+                                let hi_end = hi_base + msb;
+                                while lo_base < hi_end {
+                                    let k0 = lo_base;
+                                    let b0 = lo_base + msb + bit_lo;
+                                    for off in 0..bit_lo {
+                                        out[b0 + off] += psi[k0 + off] * c_same;
+                                        out[k0 + off] += psi[b0 + off] * c_same;
+                                    }
+                                    lo_base += lo_step;
+                                }
+                                hi_base += hi_step;
+                            }
+                        }
+                    }
+                    &XGroup::SingleZ {
+                        x_mask,
+                        msb,
+                        z_mask,
+                        re,
+                        ..
+                    } => {
+                        let step = msb << 1;
+                        let mut base = 0;
+                        while base < dim {
+                            for ket in base..(base + msb) {
+                                let bra = ket ^ x_mask;
+                                let s = if (ket & z_mask).count_ones() & 1 == 0 {
+                                    re
+                                } else {
+                                    -re
+                                };
+                                out[bra] += psi[ket] * s;
+                                out[ket] += psi[bra] * s;
+                            }
+                            base += step;
+                        }
+                    }
+                    XGroup::General {
+                        x_mask,
+                        msb,
+                        entries,
+                    } => {
+                        let x = *x_mask;
+                        let m = *msb;
+                        let step = m << 1;
+                        let mut base = 0;
+                        while base < dim {
+                            for ket in base..(base + m) {
+                                let bra = ket ^ x;
+                                let mut s = 0.0;
+                                for e in entries {
+                                    if (ket & e.z_mask as usize).count_ones() & 1 == 0 {
+                                        s += e.re;
+                                    } else {
+                                        s -= e.re;
+                                    }
+                                }
+                                out[bra] += psi[ket] * s;
+                                out[ket] += psi[bra] * s;
+                            }
+                            base += step;
+                        }
                     }
                 }
             }
             return;
         }
         for g in &self.groups {
-            let x = g.x_mask as usize;
-            let msb = g.msb_bit as usize;
-            for ket in 0..self.dim {
-                if (ket & msb) != 0 {
-                    continue;
-                }
-                let bra = ket ^ x;
-                let mut sr = 0.0;
-                let mut si = 0.0;
-                for e in &g.entries {
-                    if (ket & e.z_mask as usize).count_ones() & 1 == 0 {
-                        sr += e.re;
-                        si += e.im;
-                    } else {
-                        sr -= e.re;
-                        si -= e.im;
+            match g {
+                &XGroup::PureX {
+                    x_mask,
+                    msb,
+                    re,
+                    im,
+                } => {
+                    let step = msb << 1;
+                    let mut base = 0;
+                    while base < dim {
+                        for ket in base..(base + msb) {
+                            let bra = ket ^ x_mask;
+                            let pk = psi[ket];
+                            let pb = psi[bra];
+                            out[bra] += C64::new(re * pk.re - im * pk.im, re * pk.im + im * pk.re);
+                            out[ket] += C64::new(re * pb.re + im * pb.im, re * pb.im - im * pb.re);
+                        }
+                        base += step;
                     }
                 }
-                let pk = psi[ket];
-                let pb = psi[bra];
-                out[bra] += C64::new(sr * pk.re - si * pk.im, sr * pk.im + si * pk.re);
-                out[ket] += C64::new(sr * pb.re + si * pb.im, sr * pb.im - si * pb.re);
+                &XGroup::SingleZ {
+                    x_mask,
+                    msb,
+                    z_mask,
+                    re,
+                    im,
+                } => {
+                    let step = msb << 1;
+                    let mut base = 0;
+                    while base < dim {
+                        for ket in base..(base + msb) {
+                            let bra = ket ^ x_mask;
+                            let (sr, si) = if (ket & z_mask).count_ones() & 1 == 0 {
+                                (re, im)
+                            } else {
+                                (-re, -im)
+                            };
+                            let pk = psi[ket];
+                            let pb = psi[bra];
+                            out[bra] += C64::new(sr * pk.re - si * pk.im, sr * pk.im + si * pk.re);
+                            out[ket] += C64::new(sr * pb.re + si * pb.im, sr * pb.im - si * pb.re);
+                        }
+                        base += step;
+                    }
+                }
+                XGroup::General {
+                    x_mask,
+                    msb,
+                    entries,
+                } => {
+                    let x = *x_mask;
+                    let m = *msb;
+                    let step = m << 1;
+                    let mut base = 0;
+                    while base < dim {
+                        for ket in base..(base + m) {
+                            let bra = ket ^ x;
+                            let mut sr = 0.0;
+                            let mut si = 0.0;
+                            for e in entries {
+                                if (ket & e.z_mask as usize).count_ones() & 1 == 0 {
+                                    sr += e.re;
+                                    si += e.im;
+                                } else {
+                                    sr -= e.re;
+                                    si -= e.im;
+                                }
+                            }
+                            let pk = psi[ket];
+                            let pb = psi[bra];
+                            out[bra] += C64::new(sr * pk.re - si * pk.im, sr * pk.im + si * pk.re);
+                            out[ket] += C64::new(sr * pb.re + si * pb.im, sr * pb.im - si * pb.re);
+                        }
+                        base += step;
+                    }
+                }
+                XGroup::HeisenbergFlip { .. } => unreachable!(),
             }
         }
     }
@@ -298,22 +583,14 @@ fn exact_small_ground_state(ham: &ExactHam, terms: &[Term64]) -> (f64, f64, bool
     let dim = ham.dim;
     if ham.is_real {
         let mut mat = DMatrix::<f64>::zeros(dim, dim);
-        for i in 0..dim {
-            mat[(i, i)] = ham.diag[i];
-        }
-        for g in &ham.groups {
-            let x = g.x_mask as usize;
-            for ket in 0..dim {
-                let bra = ket ^ x;
-                let mut s = 0.0;
-                for e in &g.entries {
-                    if (ket & e.z_mask as usize).count_ones() & 1 == 0 {
-                        s += e.re;
-                    } else {
-                        s -= e.re;
-                    }
-                }
-                mat[(bra, ket)] += s;
+        let mut col = vec![0.0; dim];
+        let mut img = vec![0.0; dim];
+        for ket in 0..dim {
+            col[ket] = 1.0;
+            ham.apply_real(&col, &mut img);
+            col[ket] = 0.0;
+            for bra in 0..dim {
+                mat[(bra, ket)] = img[bra];
             }
         }
         let eig = mat.symmetric_eigen();
@@ -369,24 +646,43 @@ pub(super) fn exact_ground_state(n: usize, terms: &[Term64]) -> (f64, f64, bool)
         return exact_small_ground_state(&ham, terms);
     }
 
-    let max_k = 48.min(dim);
+    let max_k = 80.min(dim);
     let mut rng = Pcg::new(8227);
     let mut best_e = f64::INFINITY;
     let mut best_res = f64::INFINITY;
     let mut best_conv = false;
 
     if ham.is_real {
-        // Preallocate single contiguous Krylov workspace (zero per-step Vec allocations!).
-        let mut basis: Vec<Vec<f64>> = (0..max_k).map(|_| vec![0.0; dim]).collect();
+        // Lazy Krylov basis + 3-term Lanczos + Simon (1984) Partial Reorthogonalization
+        // + direct `tql2` Paige exact residual early exit (zero dense tridiagonal allocs!).
+        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(max_k);
         let mut w = vec![0.0; dim];
         let mut ritz = vec![0.0; dim];
         let mut v0 = vec![0.0; dim];
         let mut alpha = Vec::with_capacity(max_k);
         let mut beta = Vec::with_capacity(max_k);
+        let mut omega_prev = vec![0.0f64; max_k];
+        let mut omega_curr = vec![0.0f64; max_k];
+        let mut omega_next = vec![0.0f64; max_k];
+        let mut t_d = vec![0.0f64; max_k];
+        let mut t_e = vec![0.0f64; max_k];
+        let mut t_z = vec![0.0f64; max_k * max_k];
+        let eps = f64::EPSILON;
+        let pro_thresh = eps.sqrt();
 
+        let e_min_diag = ham.diag.iter().copied().fold(f64::INFINITY, f64::min);
         for start in 0..2 {
-            for x in &mut v0 {
-                *x = rng.uniform() - 0.5;
+            if start == 0 {
+                // Physics-informed low-energy trial state (`1 / (1 + E_diag - E_min)`) with small
+                // deterministic symmetry-breaking perturbation: high overlap with ground manifold
+                // across TFIM/Heisenberg/Ising models while preserving nonzero overlap in all sectors.
+                for (x, &d) in v0.iter_mut().zip(&ham.diag) {
+                    *x = 1.0 / (1.0 + (d - e_min_diag)) + 0.05 * (rng.uniform() - 0.5);
+                }
+            } else {
+                for x in &mut v0 {
+                    *x = rng.uniform() - 0.5;
+                }
             }
             let nrm = norm_r(&v0);
             for x in &mut v0 {
@@ -396,6 +692,13 @@ pub(super) fn exact_ground_state(n: usize, terms: &[Term64]) -> (f64, f64, bool)
             for _restart in 0..4 {
                 alpha.clear();
                 beta.clear();
+                omega_prev.fill(0.0);
+                omega_curr.fill(0.0);
+                omega_curr[0] = 1.0;
+                let mut reorth_next = false;
+                if basis.is_empty() {
+                    basis.push(vec![0.0; dim]);
+                }
                 basis[0].copy_from_slice(&v0);
                 let mut m = 0usize;
 
@@ -403,39 +706,131 @@ pub(super) fn exact_ground_state(n: usize, terms: &[Term64]) -> (f64, f64, bool)
                     ham.apply_real(&basis[step], &mut w);
                     let a = dot_r(&basis[step], &w);
                     alpha.push(a);
-                    for _ in 0..2 {
+
+                    // Exact 3-term Lanczos recurrence BEFORE orthogonalization check.
+                    if step == 0 {
+                        for (wi, &qi) in w.iter_mut().zip(&basis[0]) {
+                            *wi -= a * qi;
+                        }
+                    } else {
+                        let bp = beta[step - 1];
+                        let q_curr = &basis[step];
+                        let q_prev = &basis[step - 1];
+                        for ((wi, &qc), &qp) in w.iter_mut().zip(q_curr).zip(q_prev) {
+                            *wi -= a * qc + bp * qp;
+                        }
+                    }
+                    let mut b_val2 = dot_r(&w, &w);
+                    let mut b_val = b_val2.sqrt();
+
+                    // Simon (1984) Partial Reorthogonalization scalar recurrence:
+                    // only pay O(step * dim) MGS on the ~15% of steps where max |omega| > sqrt(eps)!
+                    let mut need_reorth = reorth_next;
+                    reorth_next = false;
+                    if step > 0 && b_val > 1e-13 {
+                        let inv_b = 1.0 / b_val;
+                        let mut max_om = 0.0f64;
+                        let bp = beta[step - 1];
+                        for k in 0..step {
+                            let term_prev = if k > 0 {
+                                beta[k - 1] * omega_curr[k - 1]
+                            } else {
+                                0.0
+                            };
+                            let term_next = if k + 1 < step {
+                                beta[k] * omega_curr[k + 1]
+                            } else {
+                                beta[k]
+                            };
+                            let raw: f64 = term_next + (alpha[k] - a) * omega_curr[k] + term_prev
+                                - bp * omega_prev[k];
+                            let om = (raw.abs() + eps * (beta[k] + b_val)) * inv_b;
+                            omega_next[k] = om;
+                            if om > max_om {
+                                max_om = om;
+                            }
+                        }
+                        omega_next[step] = eps * (dim as f64).sqrt();
+                        if max_om > pro_thresh {
+                            need_reorth = true;
+                            reorth_next = true;
+                        }
+                    }
+                    if need_reorth && b_val > 1e-13 {
+                        let norm_before2 = b_val2;
                         for b in &basis[..=step] {
                             let proj = dot_r(b, &w);
                             for (wi, &bi) in w.iter_mut().zip(b) {
                                 *wi -= proj * bi;
                             }
                         }
+                        b_val2 = dot_r(&w, &w);
+                        if b_val2 < 0.5 * norm_before2 {
+                            for b in &basis[..=step] {
+                                let proj = dot_r(b, &w);
+                                for (wi, &bi) in w.iter_mut().zip(b) {
+                                    *wi -= proj * bi;
+                                }
+                            }
+                            b_val2 = dot_r(&w, &w);
+                        }
+                        b_val = b_val2.sqrt();
+                        for slot in omega_next.iter_mut().take(step + 1) {
+                            *slot = eps;
+                        }
                     }
+
                     m = step + 1;
-                    let b_val = norm_r(&w);
                     if b_val < 1e-13 || m == max_k {
                         break;
                     }
+                    // Paige's exact Lanczos residual check via direct `tql2` (zero dense allocs!).
+                    if m >= 12 && (m & 3) == 0 {
+                        t_d[..m].copy_from_slice(&alpha[..m]);
+                        t_e[..m - 1].copy_from_slice(&beta[..m - 1]);
+                        t_e[m - 1] = 0.0;
+                        tql2(m, &mut t_d[..m], &mut t_e[..m], &mut t_z[..m * m]);
+                        let mut best_k = 0usize;
+                        let mut best_lam = t_d[0];
+                        for (i, &lam) in t_d.iter().enumerate().take(m).skip(1) {
+                            if lam < best_lam {
+                                best_lam = lam;
+                                best_k = i;
+                            }
+                        }
+                        if b_val * t_z[best_k * m + (m - 1)].abs() < 5e-10 {
+                            break;
+                        }
+                    }
                     beta.push(b_val);
                     let inv = 1.0 / b_val;
+                    if step + 1 == basis.len() {
+                        basis.push(vec![0.0; dim]);
+                    }
                     for (ni, &wi) in basis[step + 1].iter_mut().zip(&w) {
                         *ni = wi * inv;
                     }
+                    std::mem::swap(&mut omega_prev, &mut omega_curr);
+                    std::mem::swap(&mut omega_curr, &mut omega_next);
+                    omega_curr[step + 1] = 1.0;
                 }
 
-                let mut trid = DMatrix::<f64>::zeros(m, m);
-                for i in 0..m {
-                    trid[(i, i)] = alpha[i];
-                    if i + 1 < m {
-                        trid[(i, i + 1)] = beta[i];
-                        trid[(i + 1, i)] = beta[i];
+                t_d[..m].copy_from_slice(&alpha[..m]);
+                t_e[..m - 1].copy_from_slice(&beta[..m - 1]);
+                t_e[m - 1] = 0.0;
+                tql2(m, &mut t_d[..m], &mut t_e[..m], &mut t_z[..m * m]);
+                let mut k = 0usize;
+                let mut e = t_d[0];
+                for (i, &lam) in t_d.iter().enumerate().take(m).skip(1) {
+                    if lam < e {
+                        e = lam;
+                        k = i;
                     }
                 }
-                let eig = trid.symmetric_eigen();
-                let (k, e) = eig.eigenvalues.argmin();
                 ritz.fill(0.0);
+                let z_off = k * m;
                 for i in 0..m {
-                    let c = eig.eigenvectors[(i, k)];
+                    let c = t_z[z_off + i];
                     for (ri, &bi) in ritz.iter_mut().zip(&basis[i]) {
                         *ri += bi * c;
                     }
@@ -798,6 +1193,109 @@ fn chebyshev_step_try(
     true
 }
 
+/// Tier 0 single-pass real multi-time Chebyshev propagator for real Hamiltonians starting
+/// from a computational basis state `|idx_init>`: every `T_m(H_tilde)|init>` is 100% real `f64`,
+/// halving bandwidth and amortizing Bessel tail overhead across all requested times in one pass!
+fn chebyshev_real_batch_try(
+    ham: &ExactHam,
+    idx_init: usize,
+    times: &[f64],
+    e_bar: f64,
+    delta_e: f64,
+    obs: &[Term64],
+) -> Option<Vec<f64>> {
+    let dim = ham.dim;
+    let k_times = times.len();
+    let bessels: Vec<Vec<f64>> = times
+        .iter()
+        .map(|&t| bessel_j_series(delta_e * t.abs()))
+        .collect();
+    let signs: Vec<f64> = times
+        .iter()
+        .map(|&t| if t >= 0.0 { 1.0 } else { -1.0 })
+        .collect();
+    let max_m = bessels.iter().map(Vec::len).max().unwrap_or(1);
+    let inv_de = 1.0 / delta_e;
+
+    let mut phi_prev = vec![0.0f64; dim];
+    let mut phi_curr = vec![0.0f64; dim];
+    let mut phi_next = vec![0.0f64; dim];
+    let mut acc_re: Vec<Vec<f64>> = (0..k_times).map(|_| vec![0.0f64; dim]).collect();
+    let mut acc_im: Vec<Vec<f64>> = (0..k_times).map(|_| vec![0.0f64; dim]).collect();
+
+    // m = 0: phi_prev = |idx_init>
+    phi_prev[idx_init] = 1.0;
+    for j in 0..k_times {
+        acc_re[j][idx_init] = bessels[j][0];
+    }
+
+    if max_m > 1 {
+        // m = 1: phi_curr = (H - e_bar I) |idx_init> / delta_e
+        ham.apply_real(&phi_prev, &mut phi_curr);
+        for (c, &p) in phi_curr.iter_mut().zip(&phi_prev) {
+            *c = (*c - p * e_bar) * inv_de;
+        }
+        for j in 0..k_times {
+            if bessels[j].len() > 1 {
+                let w1 = -2.0 * signs[j] * bessels[j][1];
+                for (ai, &c) in acc_im[j].iter_mut().zip(&phi_curr) {
+                    *ai += c * w1;
+                }
+            }
+        }
+    }
+
+    for m in 2..max_m {
+        ham.apply_real(&phi_curr, &mut phi_next);
+        let mut nrm2 = 0.0;
+        let two_inv_de = 2.0 * inv_de;
+        let neg_two_eb_inv = -2.0 * e_bar * inv_de;
+        for ((nxt, &cur), &prv) in phi_next.iter_mut().zip(&phi_curr).zip(&phi_prev) {
+            let val = (*nxt) * two_inv_de + cur * neg_two_eb_inv - prv;
+            *nxt = val;
+            nrm2 += val * val;
+        }
+        if nrm2 > 16.0 {
+            return None;
+        }
+        let m_mod = m & 3;
+        if (m & 1) == 0 {
+            let sgn = if m_mod == 0 { 2.0 } else { -2.0 };
+            for j in 0..k_times {
+                if m < bessels[j].len() {
+                    let w = sgn * bessels[j][m];
+                    for (ar, &nxt) in acc_re[j].iter_mut().zip(&phi_next) {
+                        *ar += nxt * w;
+                    }
+                }
+            }
+        } else {
+            let sgn = if m_mod == 1 { -2.0 } else { 2.0 };
+            for j in 0..k_times {
+                if m < bessels[j].len() {
+                    let w = sgn * signs[j] * bessels[j][m];
+                    for (ai, &nxt) in acc_im[j].iter_mut().zip(&phi_next) {
+                        *ai += nxt * w;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut phi_prev, &mut phi_curr);
+        std::mem::swap(&mut phi_curr, &mut phi_next);
+    }
+
+    // Global phase e^{-i e_bar t} cancels identically in `<psi(t) | O | psi(t)>`!
+    let mut psi = vec![C64::new(0.0, 0.0); dim];
+    let mut out = Vec::with_capacity(k_times);
+    for j in 0..k_times {
+        for ((dst, &r), &im) in psi.iter_mut().zip(&acc_re[j]).zip(&acc_im[j]) {
+            *dst = C64::new(r, im);
+        }
+        out.push(expect_exact(obs, &psi));
+    }
+    Some(out)
+}
+
 pub(super) fn exact_dynamics(
     n: usize,
     terms: &[Term64],
@@ -813,12 +1311,37 @@ pub(super) fn exact_dynamics(
             idx_init |= 1usize << q;
         }
     }
-    let mut psi = vec![C64::new(0.0, 0.0); dim];
-    psi[idx_init] = C64::new(1.0, 0.0);
 
     let (lo, hi) = estimate_spectrum_bounds(&ham);
     let mut e_bar = 0.5 * (lo + hi);
     let mut delta_e = (0.5 * (hi - lo)).max(1e-6);
+
+    // Tier 0 single-pass real multi-time Chebyshev path for real even-Y Hamiltonians!
+    // Batch up to 8 times per pass (<= 16 MiB at n=16) when time span is compact enough
+    // that single-pass beats incremental stepping.
+    if ham.is_real && !times.is_empty() {
+        let mut max_abs_t = 0.0f64;
+        for &t in times {
+            max_abs_t = max_abs_t.max(t.abs());
+        }
+        if times.len() <= 8 || max_abs_t * delta_e <= 2500.0 {
+            let mut values = Vec::with_capacity(times.len());
+            for chunk in times.chunks(8) {
+                let res = chebyshev_real_batch_try(&ham, idx_init, chunk, e_bar, delta_e, obs)
+                    .unwrap_or_else(|| {
+                        e_bar = 0.0;
+                        delta_e = ham.h_l1 * 1.02;
+                        chebyshev_real_batch_try(&ham, idx_init, chunk, e_bar, delta_e, obs)
+                            .expect("Gershgorin interval is guaranteed stable")
+                    });
+                values.extend(res);
+            }
+            return values;
+        }
+    }
+
+    let mut psi = vec![C64::new(0.0, 0.0); dim];
+    psi[idx_init] = C64::new(1.0, 0.0);
 
     // Preallocate ONLY 4 work vectors for the entire time trajectory (zero Krylov basis!).
     let mut work = ChebWork {

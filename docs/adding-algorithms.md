@@ -42,8 +42,8 @@ for file in verification/contracts/*.rs; do kani "$file" || exit 1; done
 | Reuse | Define which inputs each intermediate depends on. Share identical work within the call. Count distinct builds on repeated, adversarial and maximum-size inputs. |
 | Schedule | Stop at the last requested decision. Batch independent work only. Keep ordered samples and RNG consumption reproducible. Distinguish unique scores from repeated draws. |
 | Bound | Cap scratch, caches and batches. Include retained state and any spill. Specify behavior at the limit. Test empty, dense, sparse, degenerate and invalid cases. |
-| Verify | Check independent probabilities, witnesses or distributions, including ties. Replay fixed seeds against the previous version. Use Milfoil for applicable arithmetic bounds. State exactly what those checks cover. |
-| Measure again | Compare the same inputs in randomized paired order at least five times. Report median solver and full replay time, separate peak allocation traces, per-case quality and regressions. Use native kernels only where profiles justify them. |
+| Verify | Check independent probabilities, witnesses or distributions, including ties. Replay fixed seeds against the previous version. Document exact integer / floating-point arithmetic bounds and what those checks cover. |
+| Measure again | Compare the same inputs in randomized paired order (typically 7 rounds single-threaded; at least 5). Report median wall time, CPU time, peak RSS, per-case quality and any regressions. |
 
 A faster simulator can still lose to a simple classical method. Record that comparison. Report CPU cost only with a defined unit and rate. A hardware cost needs a matching workload and a traceable billing basis.
 

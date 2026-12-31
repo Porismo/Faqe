@@ -2,10 +2,9 @@
 //! excitation-indexed SoA CSR Selected CI (HCI), and candidate generator.
 //! See docs/algorithms/chemistry.md and docs/performance-doctrine.md.
 use super::davidson::{davidson_solve, DavidsonOpts};
-use super::general::{Det, Hamiltonian};
+use super::general::{Det, FxHashMap, Hamiltonian};
 use crate::kernels::chemistry::{double_phase, single_phase};
 use nalgebra::DMatrix;
-use std::collections::HashMap;
 
 // ===== SPARSE O(nnz(ERI)) SIGNED HEAT-BATH TABLES (WHITTEN / HOLMES) =====
 
@@ -16,6 +15,9 @@ pub(super) struct HeatBathTables {
     same: Vec<Vec<(u8, u8, f64)>>,
     /// For `(i, j)`: `(a, b, signed g)` sorted by `|g|` desc.
     opp: Vec<Vec<(u8, u8, f64)>>,
+    /// Sparse list of target orbitals `a != i` with any nonzero 1-body or diagonal-coupled 2-body
+    /// single-excitation integral to `i` (eliminates O(norb) zero-coupling scans!).
+    single_adj: Vec<Vec<u8>>,
     norb: usize,
 }
 
@@ -24,14 +26,24 @@ impl HeatBathTables {
         let n = ham.norb;
         let mut opp: Vec<Vec<(u8, u8, f64)>> = vec![Vec::new(); n * n];
         let mut same: Vec<Vec<(u8, u8, f64)>> = vec![Vec::new(); n * n];
+        let mut single_mask = vec![0u64; n];
+        for (i, slot) in single_mask.iter_mut().enumerate().take(n) {
+            for a in 0..n {
+                if a != i && ham.h(a, i).abs() > 1e-13 {
+                    *slot |= 1u64 << a;
+                }
+            }
+        }
 
         // Scatter all 8 chemist-notation symmetry images of each nonzero ERI `(p, q | r, s)`
-        // into `opp[i*n + j]` for `(a, i | b, j)` with `a != i` and `b != j`.
+        // into `opp[i*n + j]` for `(a, i | b, j)` with `a != i` and `b != j`, and mark single
+        // excitation targets `(a, i | r, r)` or `(a, r | r, i)`.
         for &(p, q, r, s) in &ham.nonzero_keys {
             let val = ham.v(p as usize, q as usize, r as usize, s as usize);
-            if val.abs() <= 1e-10 {
+            if val.abs() <= 1e-13 {
                 continue;
             }
+            let keep_double = val.abs() > 1e-10;
             let imgs = [
                 (p, q, r, s),
                 (q, p, r, s),
@@ -43,9 +55,24 @@ impl HeatBathTables {
                 (s, r, q, p),
             ];
             for &(a, i, b, j) in &imgs {
-                if a != i && b != j {
+                if keep_double && a != i && b != j {
                     opp[i as usize * n + j as usize].push((a, b, val));
                 }
+                if a != i && b == j {
+                    single_mask[i as usize] |= 1u64 << a;
+                }
+                if a != j && i == b {
+                    single_mask[j as usize] |= 1u64 << a;
+                }
+            }
+        }
+        let mut single_adj: Vec<Vec<u8>> = vec![Vec::new(); n];
+        for i in 0..n {
+            let mut m = single_mask[i] & !(1u64 << i);
+            while m != 0 {
+                let a = m.trailing_zeros() as u8;
+                single_adj[i].push(a);
+                m &= m - 1;
             }
         }
 
@@ -91,7 +118,12 @@ impl HeatBathTables {
                 same[i * n + j] = s_list;
             }
         }
-        Self { same, opp, norb: n }
+        Self {
+            same,
+            opp,
+            single_adj,
+            norb: n,
+        }
     }
 }
 
@@ -104,9 +136,9 @@ pub(super) struct HciMatrix {
     row_col: Vec<Vec<u32>>,
     row_val: Vec<Vec<f64>>,
     /// Exact Slater-Condon coupling indices (eliminates O(N_det^2) all-pairs scans!):
-    by_alpha: HashMap<u64, Vec<u32>>,
-    by_beta: HashMap<u64, Vec<u32>>,
-    alpha_n1: HashMap<u64, Vec<u32>>,
+    by_alpha: FxHashMap<u64, Vec<u32>>,
+    by_beta: FxHashMap<u64, Vec<u32>>,
+    alpha_n1: FxHashMap<u64, Vec<u32>>,
     seen: Vec<u32>,
     stamp: u32,
 }
@@ -118,9 +150,9 @@ impl HciMatrix {
             diag: Vec::new(),
             row_col: Vec::new(),
             row_val: Vec::new(),
-            by_alpha: HashMap::new(),
-            by_beta: HashMap::new(),
-            alpha_n1: HashMap::new(),
+            by_alpha: FxHashMap::default(),
+            by_beta: FxHashMap::default(),
+            alpha_n1: FxHashMap::default(),
             seen: Vec::new(),
             stamp: 0,
         };
@@ -299,9 +331,10 @@ pub(super) fn generate_connected(
         b_bits &= b_bits - 1;
     }
 
-    // Singles (alpha & beta) via direct single-excitation helpers.
+    // Singles (alpha & beta) via sparse active single-excitation targets!
     for &i in &occ_a[..na] {
-        for a in 0..n {
+        for &a_u8 in &tables.single_adj[i] {
+            let a = a_u8 as usize;
             if (det.alpha >> a) & 1 == 0 {
                 let h = ham.single_alpha(det, i, a);
                 if (h * abs_w).abs() >= eps {
@@ -315,7 +348,8 @@ pub(super) fn generate_connected(
         }
     }
     for &i in &occ_b[..nb] {
-        for a in 0..n {
+        for &a_u8 in &tables.single_adj[i] {
+            let a = a_u8 as usize;
             if (det.beta >> a) & 1 == 0 {
                 let h = ham.single_beta(det, i, a);
                 if (h * abs_w).abs() >= eps {

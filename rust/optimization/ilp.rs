@@ -4,7 +4,7 @@
 //! threshold-polytope coefficient tightening, Crowder-Johnson-Padberg (1983) reduced-cost
 //! fixing, and zero-allocation incremental sparse `i128` branch-and-bound.
 //! See docs/algorithms/ilp.md and docs/performance-doctrine.md.
-use super::simplex::{simplex_lp, LpOutcome};
+use super::simplex::{simplex_lp, LpOutcome, SimplexWorkspace, SubLpOutcome};
 use crate::kernels::ilp::{branch_bound, dual_gain, reduced_cost_fix, row_limits, tighten_coeff};
 use crate::random::Pcg;
 use anyhow::{bail, ensure, Result};
@@ -16,6 +16,9 @@ const MAX_VARS: usize = 512;
 const MAX_CONSTRAINTS: usize = 512;
 const MAX_COEFF: i64 = 1_000_000_000_000;
 const VISITS: usize = 1 << 22;
+const STATIC_PROBE_VISITS: usize = 2048;
+const NODE_LP_MAX_ROWS: usize = 96;
+const NODE_LP_CAP: usize = 16_384;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,9 +205,8 @@ pub(crate) fn is_feasible(c: &Canonical, x: &[u8]) -> bool {
     true
 }
 
-/// Choose the largest dyadic precision `shift` in `[0, 30]` such that every price scales
-/// below `2^51`, making `p_json = p_int / 2^shift` bit-for-bit exact in `f64` and `i128` safe.
-fn snap_prices(raw: &[f64]) -> (u32, Vec<i128>, Vec<f64>) {
+/// Snap raw prices into reusable `ints` buffer with zero heap allocation.
+fn snap_prices_into(raw: &[f64], ints: &mut Vec<i128>) -> u32 {
     let max_p = raw
         .iter()
         .copied()
@@ -216,18 +218,25 @@ fn snap_prices(raw: &[f64]) -> (u32, Vec<i128>, Vec<f64>) {
         shift -= 1;
     }
     let scale = (1u64 << shift) as f64;
-    let mut ints = Vec::with_capacity(raw.len());
-    let mut clean = Vec::with_capacity(raw.len());
+    ints.clear();
     for &p in raw {
         let clamped = if p.is_finite() && p > 0.0 {
             p.min(limit / scale)
         } else {
             0.0
         };
-        let q = (clamped * scale).round() as i128;
-        ints.push(q);
-        clean.push(q as f64 / scale);
+        ints.push((clamped * scale).round() as i128);
     }
+    shift
+}
+
+/// Choose the largest dyadic precision `shift` in `[0, 30]` such that every price scales
+/// below `2^51`, making `p_json = p_int / 2^shift` bit-for-bit exact in `f64` and `i128` safe.
+fn snap_prices(raw: &[f64]) -> (u32, Vec<i128>, Vec<f64>) {
+    let mut ints = Vec::with_capacity(raw.len());
+    let shift = snap_prices_into(raw, &mut ints);
+    let scale = (1u64 << shift) as f64;
+    let clean: Vec<f64> = ints.iter().map(|&q| q as f64 / scale).collect();
     (shift, ints, clean)
 }
 
@@ -588,6 +597,8 @@ impl TightRows {
 /// Zero-allocation incremental sparse branch-and-bound:
 /// - Incremental `min_lhs[i]` + dirty-row queue (`O(deg)` per fix instead of `O(m*n)`)
 /// - `O(1)` incremental Lagrangian `cur_bound`
+/// - Exact `i128`-certified node-LP tightening (Bounded-Variable Revised Simplex + exact
+///   `branch_bound` / `reduced_cost_fix` / Farkas pruning + most-fractional branching)
 /// - Crowder-Johnson-Padberg (1983) reduced-cost fixing with early break on sorted `order`
 /// - Single reusable `trail` with `undo_to(mark)` (zero per-node heap allocations).
 struct BranchSearch<'a> {
@@ -597,6 +608,7 @@ struct BranchSearch<'a> {
     gains: &'a [i128],
     order: Vec<usize>,
     fixed: Vec<u8>,
+    free_count: usize,
     min_lhs: Vec<i128>,
     cur_bound: i128,
     trail: Vec<usize>,
@@ -604,6 +616,20 @@ struct BranchSearch<'a> {
     in_dirty: Vec<bool>,
     incumbent: Option<(i128, Vec<u8>)>,
     visits: usize,
+    visit_limit: usize,
+    lp_ws: Option<SimplexWorkspace>,
+    lp_x: Vec<f64>,
+    lp_y: Vec<f64>,
+    p_ints: Vec<i128>,
+    node_gains: Vec<i128>,
+    cand_x: Vec<u8>,
+    node_lp_calls: usize,
+}
+
+#[derive(Copy, Clone)]
+enum SearchBudget {
+    Static(usize),
+    NodeLp(usize),
 }
 
 impl<'a> BranchSearch<'a> {
@@ -614,7 +640,12 @@ impl<'a> BranchSearch<'a> {
         gains: &'a [i128],
         order: Vec<usize>,
         incumbent: Option<(i128, Vec<u8>)>,
+        budget: SearchBudget,
     ) -> Self {
+        let (enable_node_lp, visit_limit) = match budget {
+            SearchBudget::Static(lim) => (false, lim),
+            SearchBudget::NodeLp(lim) => (true, lim),
+        };
         let tight = TightRows::from_canonical(c);
         let m = tight.m;
         let mut min_lhs = vec![0i128; m];
@@ -631,6 +662,7 @@ impl<'a> BranchSearch<'a> {
         }
         let fixed = vec![2u8; c.n];
         let cur_bound = branch_bound(p_dot_b, gains, &fixed);
+        let use_lp = enable_node_lp && c.m > 0 && c.m <= NODE_LP_MAX_ROWS;
         Self {
             c,
             tight,
@@ -638,6 +670,7 @@ impl<'a> BranchSearch<'a> {
             gains,
             order,
             fixed,
+            free_count: c.n,
             min_lhs,
             cur_bound,
             trail: Vec::with_capacity(c.n),
@@ -645,6 +678,18 @@ impl<'a> BranchSearch<'a> {
             in_dirty: vec![false; m],
             incumbent,
             visits: 0,
+            visit_limit,
+            lp_ws: use_lp.then(|| SimplexWorkspace::new(c.n, c.m)),
+            lp_x: if use_lp { vec![0.0; c.n] } else { Vec::new() },
+            lp_y: if use_lp { vec![0.0; c.m] } else { Vec::new() },
+            p_ints: if use_lp {
+                Vec::with_capacity(c.m)
+            } else {
+                Vec::new()
+            },
+            node_gains: if use_lp { vec![0; c.n] } else { Vec::new() },
+            cand_x: if use_lp { vec![0; c.n] } else { Vec::new() },
+            node_lp_calls: 0,
         }
     }
 
@@ -654,6 +699,7 @@ impl<'a> BranchSearch<'a> {
     fn fix_var(&mut self, j: usize, val: u8) -> bool {
         debug_assert_eq!(self.fixed[j], 2);
         self.fixed[j] = val;
+        self.free_count -= 1;
         self.trail.push(j);
         let g = self.gains[j];
         if val == 0 {
@@ -703,6 +749,7 @@ impl<'a> BranchSearch<'a> {
             let j = self.trail.pop().unwrap();
             let val = self.fixed[j];
             self.fixed[j] = 2;
+            self.free_count += 1;
             let g = self.gains[j];
             if val == 0 {
                 if g > 0 {
@@ -726,7 +773,7 @@ impl<'a> BranchSearch<'a> {
     }
 
     /// Propagate dirty rows + Crowder-Johnson-Padberg reduced-cost fixing to fixed point.
-    fn propagate(&mut self, start_depth: usize) -> bool {
+    fn propagate(&mut self) -> bool {
         let mut head = 0usize;
         loop {
             while head < self.dirty.len() {
@@ -775,7 +822,7 @@ impl<'a> BranchSearch<'a> {
             }
             let gap = self.cur_bound - target;
             let mut fixed_any = false;
-            for idx in start_depth..self.order.len() {
+            for idx in 0..self.order.len() {
                 let j = self.order[idx];
                 let g = self.gains[j];
                 if g.abs() <= gap {
@@ -815,9 +862,142 @@ impl<'a> BranchSearch<'a> {
         true
     }
 
-    fn dfs(&mut self, depth: usize) -> bool {
+    /// Pick the most-fractional free variable from `lp_x`, tie-breaking by `|obj[j]|` and degree.
+    fn pick_most_fractional(&self, lp_x: &[f64]) -> Option<(usize, u8)> {
+        let mut best: Option<(usize, f64, i64, usize, u8)> = None;
+        for (j, &xv) in lp_x.iter().enumerate().take(self.c.n) {
+            if self.fixed[j] != 2 {
+                continue;
+            }
+            let dist = (xv - 0.5).abs();
+            let oabs = self.c.obj[j].abs();
+            let deg = self.c.col_rows(j).len();
+            let better = match best {
+                None => true,
+                Some((_, bd, bo, bdeg, _)) => {
+                    dist < bd - 1e-9 || ((dist - bd).abs() <= 1e-9 && (oabs, deg) > (bo, bdeg))
+                }
+            };
+            if better {
+                best = Some((j, dist, oabs, deg, u8::from(xv >= 0.5)));
+            }
+        }
+        best.map(|(j, _, _, _, pref)| (j, pref))
+    }
+
+    /// Solve the residual node LP and certify pruning / reduced-cost fixing in exact `i128`
+    /// using the Kani-verified `dual_gain`, `branch_bound`, and `reduced_cost_fix` kernels.
+    /// Returns `None` if the subtree is exactly pruned (infeasible or bounded out), or
+    /// `Some(choice)` with an optional most-fractional branching decision.
+    fn tighten_with_node_lp(&mut self) -> Option<Option<(usize, u8)>> {
+        let outcome = {
+            let ws = self.lp_ws.as_mut()?;
+            self.node_lp_calls += 1;
+            ws.solve_subproblem(self.c, Some(&self.fixed), &mut self.lp_x, &mut self.lp_y)
+        };
+        let c = self.c;
+        match outcome {
+            SubLpOutcome::Fallback => Some(None),
+            SubLpOutcome::Infeasible => {
+                let _shift = snap_prices_into(&self.lp_y, &mut self.p_ints);
+                let p_dot_b: i128 = self
+                    .p_ints
+                    .iter()
+                    .zip(&c.rhs)
+                    .map(|(&p, &b)| p * i128::from(b))
+                    .sum();
+                for j in 0..c.n {
+                    self.node_gains[j] = dual_gain(0, &self.p_ints, c.col_rows(j), c.col_vals(j));
+                }
+                if branch_bound(p_dot_b, &self.node_gains, &self.fixed) < 0 {
+                    return None;
+                }
+                Some(None)
+            }
+            SubLpOutcome::Optimal => {
+                // Check rounded LP solution as a zero-cost primal incumbent candidate.
+                let mut all_int = true;
+                for j in 0..c.n {
+                    if self.fixed[j] < 2 {
+                        self.cand_x[j] = self.fixed[j];
+                    } else {
+                        let xv = self.lp_x[j];
+                        if xv > 1e-6 && xv < 1.0 - 1e-6 {
+                            all_int = false;
+                        }
+                        self.cand_x[j] = u8::from(xv >= 0.5);
+                    }
+                }
+                if is_feasible(c, &self.cand_x) {
+                    let val = evaluate_raw(&c.obj, &self.cand_x);
+                    if self.incumbent.as_ref().is_none_or(|&(bv, _)| val > bv) {
+                        self.incumbent = Some((val, self.cand_x.clone()));
+                    }
+                }
+
+                // Exact i128 node dual bound certification via Kani-verified kernels.
+                let n_shift = snap_prices_into(&self.lp_y, &mut self.p_ints);
+                let p_dot_b: i128 = self
+                    .p_ints
+                    .iter()
+                    .zip(&c.rhs)
+                    .map(|(&p, &b)| p * i128::from(b))
+                    .sum();
+                for j in 0..c.n {
+                    self.node_gains[j] = dual_gain(
+                        i128::from(c.obj[j]) << n_shift,
+                        &self.p_ints,
+                        c.col_rows(j),
+                        c.col_vals(j),
+                    );
+                }
+                let node_bnd = branch_bound(p_dot_b, &self.node_gains, &self.fixed);
+                if let Some((best_val, _)) = self.incumbent {
+                    let target = (best_val + 1) << n_shift;
+                    if node_bnd < target {
+                        return None;
+                    }
+                    // Node-level Crowder-Johnson-Padberg reduced-cost fixing in exact i128!
+                    let gap = node_bnd - target;
+                    let mut fixed_any = false;
+                    for j in 0..c.n {
+                        if self.fixed[j] == 2 {
+                            let g = self.node_gains[j];
+                            if g.abs() > gap {
+                                let forced = reduced_cost_fix(node_bnd, g, target);
+                                if forced < 2 {
+                                    if !self.fix_var(j, forced) {
+                                        self.clear_dirty();
+                                        return None;
+                                    }
+                                    fixed_any = true;
+                                }
+                            }
+                        }
+                    }
+                    if fixed_any && !self.propagate() {
+                        self.clear_dirty();
+                        return None;
+                    }
+                    if let Some((bv2, _)) = self.incumbent {
+                        if self.cur_bound < (bv2 + 1) << self.shift {
+                            return None;
+                        }
+                    }
+                }
+                if all_int && self.free_count > 0 {
+                    // Integer LP solution already evaluated above; if exact i128 gap remains
+                    // due to price snapping, fall through to branch on a free variable.
+                    return Some(None);
+                }
+                Some(self.pick_most_fractional(&self.lp_x))
+            }
+        }
+    }
+
+    fn dfs(&mut self, depth: usize, root_lp: Option<&[f64]>) -> bool {
         self.visits += 1;
-        if self.visits > VISITS {
+        if self.visits > self.visit_limit {
             return false;
         }
         if let Some((best_val, _)) = self.incumbent {
@@ -825,11 +1005,7 @@ impl<'a> BranchSearch<'a> {
                 return true;
             }
         }
-        let mut next = depth;
-        while next < self.order.len() && self.fixed[self.order[next]] != 2 {
-            next += 1;
-        }
-        if next == self.order.len() {
+        if self.free_count == 0 {
             if is_feasible(self.c, &self.fixed) {
                 let val = evaluate_raw(&self.c.obj, &self.fixed);
                 if self.incumbent.as_ref().is_none_or(|&(bv, _)| val > bv) {
@@ -838,20 +1014,59 @@ impl<'a> BranchSearch<'a> {
             }
             return true;
         }
-        let var = self.order[next];
-        let pref = u8::from(self.gains[var] > 0);
+
+        let node_mark = self.trail.len();
+        let lp_choice = if depth == 0 {
+            root_lp.and_then(|rx| self.pick_most_fractional(rx))
+        } else if self.lp_ws.is_some() && self.free_count >= 10 && self.node_lp_calls < NODE_LP_CAP
+        {
+            match self.tighten_with_node_lp() {
+                None => {
+                    self.undo_to(node_mark);
+                    return true;
+                }
+                Some(choice) => {
+                    if self.free_count == 0 {
+                        if is_feasible(self.c, &self.fixed) {
+                            let val = evaluate_raw(&self.c.obj, &self.fixed);
+                            if self.incumbent.as_ref().is_none_or(|&(bv, _)| val > bv) {
+                                self.incumbent = Some((val, self.fixed.clone()));
+                            }
+                        }
+                        self.undo_to(node_mark);
+                        return true;
+                    }
+                    choice
+                }
+            }
+        } else {
+            None
+        };
+
+        let (var, pref) = if let Some(pair) = lp_choice {
+            pair
+        } else {
+            let Some(&v) = self.order.iter().find(|&&j| self.fixed[j] == 2) else {
+                self.undo_to(node_mark);
+                return true;
+            };
+            (v, u8::from(self.gains[v] > 0))
+        };
+
         for val in [pref, 1 - pref] {
             let mark = self.trail.len();
-            let ok = self.fix_var(var, val) && self.propagate(next + 1);
+            let ok = self.fix_var(var, val) && self.propagate();
             if !ok {
                 self.clear_dirty();
             }
-            let done = if ok { self.dfs(next + 1) } else { true };
+            let done = if ok { self.dfs(depth + 1, None) } else { true };
             self.undo_to(mark);
             if !done {
+                self.undo_to(node_mark);
                 return false;
             }
         }
+        self.undo_to(node_mark);
         true
     }
 }
@@ -988,19 +1203,51 @@ pub fn solve(
         }
     }
 
-    // 4. Zero-allocation incremental sparse i128 branch-and-bound.
+    // 4. Two-stage zero-allocation incremental sparse i128 branch-and-bound:
+    //    Stage A: ultra-fast static-dual propagation probe (`<= 2048` visits, <0.2ms) closes
+    //             equality-heavy / small-tree instances without any extra LP solves.
+    //    Stage B: if still open and simplex succeeded (`m <= 96`), escalate to exact `i128`-certified
+    //             node-LP branch-and-bound with node-level CJP fixing & most-fractional branching.
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&j| Reverse((gains[j].abs(), c.col_rows(j).len())));
+    let mut best_inc = incumbent.map(|x| (evaluate_raw(&c.obj, &x), x));
+    let use_two_stage = lp_x.is_some() && c.m > 0 && c.m <= NODE_LP_MAX_ROWS;
+    let probe_limit = if use_two_stage {
+        STATIC_PROBE_VISITS
+    } else {
+        VISITS
+    };
     let mut search = BranchSearch::new(
         &c,
         shift,
         p_dot_b,
         &gains,
-        order,
-        incumbent.map(|x| (evaluate_raw(&c.obj, &x), x)),
+        order.clone(),
+        best_inc.take(),
+        SearchBudget::Static(probe_limit),
     );
-    let root_ok = search.seed_all_rows_dirty() && search.propagate(0);
-    let complete = if root_ok { search.dfs(0) } else { true };
+    let root_ok = search.seed_all_rows_dirty() && search.propagate();
+    let mut complete = if root_ok { search.dfs(0, None) } else { true };
+    best_inc = search.incumbent;
+
+    if !complete && use_two_stage {
+        let mut lp_search = BranchSearch::new(
+            &c,
+            shift,
+            p_dot_b,
+            &gains,
+            order,
+            best_inc.take(),
+            SearchBudget::NodeLp(VISITS),
+        );
+        let root_ok2 = lp_search.seed_all_rows_dirty() && lp_search.propagate();
+        complete = if root_ok2 {
+            lp_search.dfs(0, lp_x.as_deref())
+        } else {
+            true
+        };
+        best_inc = lp_search.incumbent;
+    }
 
     let bound_raw = if c.minimize {
         -dual_floor_canon
@@ -1009,7 +1256,7 @@ pub fn solve(
     };
 
     if complete {
-        match search.incumbent {
+        match best_inc {
             Some((_, x)) => {
                 let best_raw = evaluate_raw(objective, &x);
                 Ok(json!({
@@ -1031,7 +1278,7 @@ pub fn solve(
             })),
         }
     } else {
-        match search.incumbent {
+        match best_inc {
             Some((_, x)) => {
                 let best_raw = evaluate_raw(objective, &x);
                 Ok(json!({

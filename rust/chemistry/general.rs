@@ -14,6 +14,30 @@ use crate::kernels::chemistry::{double_phase, excitation_degree, next_combinatio
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast deterministic FxHash for `u64` and `Det` keys (eliminates SipHash overhead in HCI/PT2).
+#[derive(Default)]
+pub(super) struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 const MAX_ORBS: usize = 64;
 const MAX_DETS: usize = 65_536;
@@ -32,6 +56,10 @@ pub(crate) struct Hamiltonian {
     pub(crate) ms2: isize,
     pub(crate) core: f64,
     h1: Vec<f64>,
+    /// L1-resident Coulomb `J[p, q] = (pp|qq)` and same-spin `JK[p, q] = (pp|qq) - (pq|qp)` tables
+    /// (`<= 32 KiB` each at `norb = 64`), eliminating `eri_key` lookups in `diag()`.
+    j_mat: Vec<f64>,
+    jk_mat: Vec<f64>,
     /// Full 8-fold symmetric dense ERI table up to 64 orbitals (<= 17.3 MiB at norb=64).
     eri: Vec<f64>,
     /// Recorded canonical nonzero ERI tuples `(p, q, r, s)` for O(nnz) table builds.
@@ -77,6 +105,8 @@ impl Hamiltonian {
             ms2,
             core,
             h1: vec![0.0; norb * norb],
+            j_mat: vec![0.0; norb * norb],
+            jk_mat: vec![0.0; norb * norb],
             eri: vec![0.0; eri_len],
             nonzero_keys: Vec::new(),
         })
@@ -109,6 +139,24 @@ impl Hamiltonian {
         let key = eri_key(p, q, r, s);
         let prev = self.eri[key];
         self.eri[key] = val;
+        // Maintain L1-resident J and JK diagonal tables in O(1).
+        let n = self.norb;
+        if p == q && r == s {
+            let delta = val - prev;
+            self.j_mat[p * n + r] += delta;
+            self.jk_mat[p * n + r] += delta;
+            if p != r {
+                self.j_mat[r * n + p] += delta;
+                self.jk_mat[r * n + p] += delta;
+            }
+        }
+        if (p == r && q == s) || (p == s && q == r) {
+            let delta = val - prev;
+            self.jk_mat[p * n + q] -= delta;
+            if p != q {
+                self.jk_mat[q * n + p] -= delta;
+            }
+        }
         if prev == 0.0 && val.abs() > 1e-13 {
             let (p0, q0) = if p >= q { (p, q) } else { (q, p) };
             let (r0, s0) = if r >= s { (r, s) } else { (s, r) };
@@ -123,35 +171,38 @@ impl Hamiltonian {
     }
 
     pub(super) fn diag(&self, d: Det) -> f64 {
+        let n = self.norb;
         let mut e = self.core;
         let mut a_bits = d.alpha;
         while a_bits != 0 {
             let p = a_bits.trailing_zeros() as usize;
             a_bits &= a_bits - 1;
-            e += self.h(p, p);
+            let row = p * n;
+            e += self.h1[row + p];
             let mut a2 = a_bits;
             while a2 != 0 {
                 let q = a2.trailing_zeros() as usize;
                 a2 &= a2 - 1;
-                e += self.v(p, p, q, q) - self.v(p, q, q, p);
+                e += self.jk_mat[row + q];
             }
             let mut b2 = d.beta;
             while b2 != 0 {
                 let q = b2.trailing_zeros() as usize;
                 b2 &= b2 - 1;
-                e += self.v(p, p, q, q);
+                e += self.j_mat[row + q];
             }
         }
         let mut b_bits = d.beta;
         while b_bits != 0 {
             let p = b_bits.trailing_zeros() as usize;
             b_bits &= b_bits - 1;
-            e += self.h(p, p);
+            let row = p * n;
+            e += self.h1[row + p];
             let mut b2 = b_bits;
             while b2 != 0 {
                 let q = b2.trailing_zeros() as usize;
                 b2 &= b2 - 1;
-                e += self.v(p, p, q, q) - self.v(p, q, q, p);
+                e += self.jk_mat[row + q];
             }
         }
         e
@@ -485,11 +536,13 @@ pub fn solve(cfg: &ChemistryConfig<'_>) -> Result<Value> {
     // Iterative Heat-Bath Selected CI (HCI) with incremental (n-1)-mask CSR + warm-start Davidson.
     let tables = HeatBathTables::build(&ham);
     let mut hci = HciMatrix::new(&ham, hf_det);
-    let mut in_space: HashMap<Det, usize> = HashMap::with_capacity(max_determinants.min(4096));
+    let mut in_space: FxHashMap<Det, usize> =
+        FxHashMap::with_capacity_and_hasher(max_determinants.min(4096), Default::default());
     in_space.insert(hf_det, 0);
 
     let (mut e_var, mut coeffs, mut converged) = (hf_energy, vec![1.0], true);
     let mut prev_coeffs: Option<Vec<f64>> = None;
+    let mut candidates: FxHashMap<Det, f64> = FxHashMap::default();
     for _iter in 0..6 {
         let (e, c, conv) = hci.solve(prev_coeffs.as_deref());
         e_var = e;
@@ -498,7 +551,7 @@ pub fn solve(cfg: &ChemistryConfig<'_>) -> Result<Value> {
         if hci.dets.len() >= max_determinants || (hci.dets.len() as u128) == fci_dim {
             break;
         }
-        let mut candidates: HashMap<Det, f64> = HashMap::new();
+        candidates.clear();
         for (&d, &ci) in hci.dets.iter().zip(&coeffs) {
             if ci.abs() < 1e-8 {
                 continue;
@@ -516,7 +569,7 @@ pub fn solve(cfg: &ChemistryConfig<'_>) -> Result<Value> {
         if candidates.is_empty() {
             break;
         }
-        let mut ranked: Vec<(Det, f64)> = candidates.into_iter().collect();
+        let mut ranked: Vec<(Det, f64)> = candidates.drain().collect();
         let room = max_determinants - hci.dets.len();
         if ranked.len() > room {
             ranked.select_nth_unstable_by(room, |a, b| {
@@ -538,7 +591,8 @@ pub fn solve(cfg: &ChemistryConfig<'_>) -> Result<Value> {
     let exact = (hci.dets.len() as u128) == fci_dim && converged;
     let energy_pt2 = if pt2 && !exact {
         let eps_pt2 = (epsilon * 0.1).max(1e-6);
-        let mut ext: HashMap<Det, f64> = HashMap::new();
+        let mut ext: FxHashMap<Det, f64> =
+            FxHashMap::with_capacity_and_hasher(4096, Default::default());
         for (&d, &ci) in hci.dets.iter().zip(&coeffs) {
             if ci.abs() < 1e-7 {
                 continue;

@@ -384,6 +384,7 @@ fn anneal_qubo_raw(
     }
     let mut best = x.clone();
     let mut queue = vec![0u32; n];
+    let mut stale_rounds = 0usize;
     for round in 0..=rounds {
         let (from, total) = match round {
             0 => (0, LONG * share),
@@ -394,18 +395,46 @@ fn anneal_qubo_raw(
             let step = from + (HEATS - from) * work / total;
             let heat = heats.get(step).copied().unwrap_or(0.);
             let before = work;
-            for v in 0..n {
-                if gains[v] > 0 || heat > 0. && (-gains[v] as f64) < heat * luck(&mut rng) {
-                    flip(v, near(v), &mut x, &mut gains);
-                    work += near(v).len().max(1);
+            if heat > 0. {
+                // Fast exact integer cutoff: `luck(&mut rng) <= 64.0` always!
+                let cutoff = -(heat * 64.0).ceil() as i64;
+                for v in 0..n {
+                    let g = gains[v];
+                    if g > 0 || (g >= cutoff && (-g as f64) < heat * luck(&mut rng)) {
+                        let nb = near(v);
+                        flip(v, nb, &mut x, &mut gains);
+                        work += nb.len().max(1);
+                    }
                 }
-            }
-            if heat == 0. && (work == before || work > 2 * total) {
-                break;
+            } else {
+                for v in 0..n {
+                    if gains[v] > 0 {
+                        let nb = near(v);
+                        flip(v, nb, &mut x, &mut gains);
+                        work += nb.len().max(1);
+                    }
+                }
+                if work == before || work > 2 * total {
+                    break;
+                }
             }
             work += n;
         }
-        merge(near, &mut best, &mut x, &mut gains, &mut queue);
+        let changed = best != x;
+        if changed {
+            let prev = best.clone();
+            merge(near, &mut best, &mut x, &mut gains, &mut queue);
+            if best == prev {
+                stale_rounds += 1;
+            } else {
+                stale_rounds = 0;
+            }
+        } else {
+            stale_rounds += 1;
+        }
+        if round >= 6 && stale_rounds >= 6 {
+            break;
+        }
     }
     let eval = |bits: &[u8]| -> f64 {
         let mut s = 0.0;
