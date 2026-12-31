@@ -44,8 +44,10 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --release --locked
 cargo build --release --locked
 ruff check tests verification && ruff format --check tests verification
+python3 verification/doctrine.py
 python3 -m pytest -q
 python3 verification/claims.py
+python3 verification/universal_bench.py --candidate target/release/faqe --rounds 1
 ```
 
 For any solver or parser performance change, snapshot the unmodified baseline binary first and run randomized paired benchmarks (single-threaded):

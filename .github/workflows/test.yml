@@ -46,8 +46,12 @@ jobs:
           persist-credentials: false
       - run: python -m pip install './reference[agent,test]'
       - run: ruff check tests verification && ruff format --check tests verification
+      - name: Enforce Performance Doctrine and Kani hygiene
+        run: python verification/doctrine.py
       # Includes the native tests of every algorithm contract; Kani proves them in the full suite.
       - run: python -m pytest -q
+      - name: Verify all 21 universal engine stress workloads and proofs
+        run: python verification/universal_bench.py --candidate target/release/faqe --rounds 1
       - uses: actions/cache@v4
         with:
           path: |
@@ -122,6 +126,8 @@ jobs:
           persist-credentials: false
       - run: python -m pip install './reference[agent,test]'
       - run: ruff check tests verification && ruff format --check tests verification
+      - name: Enforce Performance Doctrine and Kani hygiene
+        run: python verification/doctrine.py
       - uses: actions/cache@v4
         with:
           path: ~/.cache/faqe/compact
@@ -148,6 +154,8 @@ jobs:
             ${{ runner.temp }}/profile/assembly.txt
             ${{ runner.temp }}/profile/kernels.su
       - run: python -m pytest -q
+      - name: Verify all 21 universal engine stress workloads and proofs
+        run: python verification/universal_bench.py --candidate target/release/faqe --rounds 1
       - run: cd "$RUNNER_TEMP" && faqe example
       - name: Replay pinned discovery benchmarks
         run: python verification/discovery.py > discovery.json

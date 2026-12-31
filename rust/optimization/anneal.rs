@@ -34,21 +34,34 @@ fn links(n: usize, edges: &[Edge]) -> (Vec<usize>, Vec<Link>) {
         })
         .collect();
     let top = parts.iter().map(|p| p.2 .1).max().unwrap_or(0);
-    let mut near = vec![vec![]; n];
+    let mut scaled: Vec<(u32, u32, i64)> = Vec::with_capacity(parts.len());
+    let mut deg = vec![0usize; n];
     for (u, v, (mantissa, exponent, sign)) in parts {
         // A normalized mantissa has 53 bits.
         let shift = 9 + top - exponent;
         let w = mantissa.checked_shr(shift as u32).unwrap_or(0) as i64 * i64::from(sign);
         if w != 0 {
-            near[u].push((v as u32, w));
-            near[v].push((u as u32, w));
+            scaled.push((u as u32, v as u32, w));
+            deg[u] += 1;
+            deg[v] += 1;
         }
     }
-    let mut start = vec![0];
-    for row in &near {
-        start.push(start[start.len() - 1] + row.len());
+    let mut start = Vec::with_capacity(n + 1);
+    start.push(0usize);
+    for &d in &deg {
+        start.push(start[start.len() - 1] + d);
     }
-    (start, near.concat())
+    let mut cursor = start[..n].to_vec();
+    let mut list = vec![(0u32, 0i64); start[n]];
+    for (u, v, w) in scaled {
+        let cu = cursor[u as usize];
+        list[cu] = (v, w);
+        cursor[u as usize] = cu + 1;
+        let cv = cursor[v as usize];
+        list[cv] = (u, w);
+        cursor[v as usize] = cv + 1;
+    }
+    (start, list)
 }
 
 // Falling temperatures in equal ratios. Each is the loss that a move accepts half of the

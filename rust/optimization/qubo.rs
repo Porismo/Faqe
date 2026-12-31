@@ -3,14 +3,14 @@
 //! max-flow and strong persistency, exact treewidth elimination, flat-CSR incremental
 //! simulated annealing with component merging, and certified dual bounds.
 //! See docs/algorithms/qubo.md and docs/performance-doctrine.md.
+use super::qpbo::{hammer_rudeanu_persist, qpbo_roof_dual};
 use super::{exact, Edge};
-use crate::kernels::qubo::{flip, hyperedge_ceiling, linear_persist, merge, Link};
+use crate::kernels::qubo::{flip, hyperedge_ceiling, merge, Link};
 use crate::lattice::engine::Rng;
 use anyhow::{ensure, Result};
 use num::{BigInt, Float, Zero};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
-use std::collections::VecDeque;
 
 const MAX_VARS: usize = 4096;
 const MAX_TERMS: usize = 100_000;
@@ -276,312 +276,6 @@ fn solve_exact_decomposed(
 }
 
 // ============== HAMMER-HANSEN-SIMEONE (1984) QPBO ROOF-DUALITY MAX-FLOW ==============
-
-#[derive(Copy, Clone)]
-struct FlowEdge {
-    to: u32,
-    rev: u32,
-    cap: f64,
-    flow: f64,
-}
-
-struct Dinic {
-    adj: Vec<Vec<FlowEdge>>,
-    level: Vec<i32>,
-    iter: Vec<usize>,
-    queue: VecDeque<usize>,
-    eps: f64,
-}
-
-impl Dinic {
-    fn new(n: usize, eps: f64) -> Self {
-        Self {
-            adj: vec![Vec::new(); n],
-            level: vec![-1; n],
-            iter: vec![0; n],
-            queue: VecDeque::with_capacity(n),
-            eps,
-        }
-    }
-
-    fn add_edge(&mut self, from: usize, to: usize, cap: f64) -> (usize, usize) {
-        let fwd_idx = self.adj[from].len();
-        let rev_idx = self.adj[to].len();
-        self.adj[from].push(FlowEdge {
-            to: to as u32,
-            rev: rev_idx as u32,
-            cap,
-            flow: 0.0,
-        });
-        self.adj[to].push(FlowEdge {
-            to: from as u32,
-            rev: fwd_idx as u32,
-            cap: 0.0,
-            flow: 0.0,
-        });
-        (from, fwd_idx)
-    }
-
-    fn bfs(&mut self, s: usize, t: usize) -> bool {
-        self.level.fill(-1);
-        self.queue.clear();
-        self.level[s] = 0;
-        self.queue.push_back(s);
-        while let Some(u) = self.queue.pop_front() {
-            let lu = self.level[u] + 1;
-            for e in &self.adj[u] {
-                let v = e.to as usize;
-                if self.level[v] < 0 && e.cap - e.flow > self.eps {
-                    self.level[v] = lu;
-                    self.queue.push_back(v);
-                }
-            }
-        }
-        self.level[t] >= 0
-    }
-
-    fn dfs(&mut self, u: usize, t: usize, pushed: f64) -> f64 {
-        if u == t || pushed <= self.eps {
-            return pushed;
-        }
-        while self.iter[u] < self.adj[u].len() {
-            let idx = self.iter[u];
-            let (v, rev, rem) = {
-                let e = self.adj[u][idx];
-                (e.to as usize, e.rev as usize, e.cap - e.flow)
-            };
-            if rem > self.eps && self.level[v] == self.level[u] + 1 {
-                let tr = self.dfs(v, t, pushed.min(rem));
-                if tr > self.eps {
-                    self.adj[u][idx].flow += tr;
-                    self.adj[v][rev].flow -= tr;
-                    return tr;
-                }
-            }
-            self.iter[u] += 1;
-        }
-        self.level[u] = -1;
-        0.0
-    }
-
-    fn max_flow(&mut self, s: usize, t: usize) -> f64 {
-        let mut total = 0.0;
-        while self.bfs(s, t) {
-            self.iter.fill(0);
-            loop {
-                let pushed = self.dfs(s, t, f64::INFINITY);
-                if pushed <= self.eps {
-                    break;
-                }
-                total += pushed;
-            }
-        }
-        total
-    }
-
-    fn reachable_from_source(&self, s: usize) -> Vec<bool> {
-        let n = self.adj.len();
-        let mut vis = vec![false; n];
-        let mut q = VecDeque::new();
-        vis[s] = true;
-        q.push_back(s);
-        while let Some(u) = q.pop_front() {
-            for e in &self.adj[u] {
-                let v = e.to as usize;
-                if !vis[v] && e.cap - e.flow > self.eps {
-                    vis[v] = true;
-                    q.push_back(v);
-                }
-            }
-        }
-        vis
-    }
-
-    fn can_reach_sink(&self, t: usize) -> Vec<bool> {
-        let n = self.adj.len();
-        let mut vis = vec![false; n];
-        let mut q = VecDeque::new();
-        vis[t] = true;
-        q.push_back(t);
-        while let Some(v) = q.pop_front() {
-            for e in &self.adj[v] {
-                let u = e.to as usize;
-                let rev = e.rev as usize;
-                let fwd = self.adj[u][rev];
-                if !vis[u] && fwd.cap - fwd.flow > self.eps {
-                    vis[u] = true;
-                    q.push_back(u);
-                }
-            }
-        }
-        vis
-    }
-}
-
-/// Exact Hammer-Hansen-Simeone (1984) + Picard-Queyranne (1980) QPBO roof-duality solver
-/// on the `2n + 2` symmetric implication network.
-///
-/// Returns `(quad_dual_messages, strong_persistency, min_cut_primal)` where:
-/// - `quad_dual_messages` achieves the exact optimal roof-duality upper bound for `proof.py`.
-/// - `strong_persistency[i]` is `0` or `1` when variable `i` takes that value in every
-///   global optimum, and `2` when unfixed.
-fn qpbo_roof_dual(c: &Canonical) -> (Vec<[f64; 2]>, Vec<u8>, Vec<u8>) {
-    let n = c.n;
-    let m = c.quad.len();
-    if m == 0 {
-        let persist: Vec<u8> = c
-            .linear
-            .iter()
-            .map(|&l| {
-                if l > 0.0 {
-                    1
-                } else if l < 0.0 {
-                    0
-                } else {
-                    2
-                }
-            })
-            .collect();
-        let primal: Vec<u8> = c.linear.iter().map(|&l| u8::from(l > 0.0)).collect();
-        return (vec![], persist, primal);
-    }
-
-    let scale = c
-        .linear
-        .iter()
-        .map(|w| w.abs())
-        .chain(c.quad.iter().map(|e| e.2.abs()))
-        .fold(1.0f64, f64::max);
-    let eps = scale * 1e-12;
-
-    let src = 2 * n;
-    let snk = 2 * n + 1;
-    let mut dinic = Dinic::new(2 * n + 2, eps);
-
-    // Track pairwise arc handles for O(1) exact message extraction after max-flow.
-    enum PairHandle {
-        Pos([(usize, usize); 4]), // (u->v, !v->!u, v->u, !u->!v)
-        Neg([(usize, usize); 2]), // (u->!v, v->!u)
-    }
-    let mut handles = Vec::with_capacity(m);
-    let mut l2: Vec<f64> = c.linear.iter().map(|&w| 2.0 * w).collect();
-
-    for &(u, v, w) in &c.quad {
-        if w > 0.0 {
-            l2[u] += w;
-            l2[v] += w;
-            let h0 = dinic.add_edge(u, v, w);
-            let h1 = dinic.add_edge(n + v, n + u, w);
-            let h2 = dinic.add_edge(v, u, w);
-            let h3 = dinic.add_edge(n + u, n + v, w);
-            handles.push(PairHandle::Pos([h0, h1, h2, h3]));
-        } else {
-            let p = -w;
-            let h0 = dinic.add_edge(u, n + v, 2.0 * p);
-            let h1 = dinic.add_edge(v, n + u, 2.0 * p);
-            handles.push(PairHandle::Neg([h0, h1]));
-        }
-    }
-    for (i, &li) in l2.iter().enumerate() {
-        if li > 0.0 {
-            dinic.add_edge(src, i, li);
-            dinic.add_edge(n + i, snk, li);
-        } else if li < 0.0 {
-            dinic.add_edge(i, snk, -li);
-            dinic.add_edge(src, n + i, -li);
-        }
-    }
-
-    let _ = dinic.max_flow(src, snk);
-    let reach_s = dinic.reachable_from_source(src);
-    let reach_t = dinic.can_reach_sink(snk);
-
-    let mut qd = Vec::with_capacity(m);
-    for (&(_, _, w), h) in c.quad.iter().zip(&handles) {
-        match *h {
-            PairHandle::Pos([h0, h1, h2, h3]) => {
-                let f_uv = dinic.adj[h0.0][h0.1].flow;
-                let f_bv_bu = dinic.adj[h1.0][h1.1].flow;
-                let f_vu = dinic.adj[h2.0][h2.1].flow;
-                let f_bu_bv = dinic.adj[h3.0][h3.1].flow;
-                let delta = 0.25 * ((f_vu + f_bu_bv) - (f_uv + f_bv_bu));
-                let a = (0.5 * w + delta).clamp(0.0, w);
-                let b = (w - a).clamp(0.0, w);
-                qd.push([a, b]);
-            }
-            PairHandle::Neg([h0, h1]) => {
-                let f0 = dinic.adj[h0.0][h0.1].flow;
-                let f1 = dinic.adj[h1.0][h1.1].flow;
-                let gamma = (0.25 * (f0 + f1)).clamp(0.0, -w);
-                qd.push([-gamma, -gamma]);
-            }
-        }
-    }
-
-    // Picard-Queyranne strong persistency from residual cut closures.
-    let mut persist = vec![2u8; n];
-    let mut primal = vec![0u8; n];
-    for i in 0..n {
-        if reach_s[i] && reach_t[n + i] && !reach_s[n + i] && !reach_t[i] {
-            persist[i] = 1;
-            primal[i] = 1;
-        } else if reach_s[n + i] && reach_t[i] && !reach_s[i] && !reach_t[n + i] {
-            persist[i] = 0;
-            primal[i] = 0;
-        } else {
-            primal[i] = u8::from(reach_s[i]);
-        }
-    }
-    (qd, persist, primal)
-}
-
-/// Apply Hammer-Rudeanu (1968) first-order discrete derivative fixing on a general PUBO
-/// using the Kani-verified `kernels::qubo::linear_persist` kernel (fixed-point on linear
-/// + incident positive/negative weights).
-fn hammer_rudeanu_persist(c: &Canonical) -> Vec<u8> {
-    let n = c.n;
-    let mut pos = vec![0.0f64; n];
-    let mut neg = vec![0.0f64; n];
-    for &(u, v, w) in &c.quad {
-        if w > 0.0 {
-            pos[u] += w;
-            pos[v] += w;
-        } else {
-            neg[u] += w;
-            neg[v] += w;
-        }
-    }
-    for (vars, w) in &c.higher {
-        for &v in vars {
-            if *w > 0.0 {
-                pos[v] += *w;
-            } else {
-                neg[v] += *w;
-            }
-        }
-    }
-    // Scale safely to i128 with conservative margins so floating rounding can never flip a fixing.
-    let scale_ref = c
-        .linear
-        .iter()
-        .map(|w| w.abs())
-        .chain(pos.iter().copied())
-        .chain(neg.iter().map(|w| w.abs()))
-        .fold(0.0f64, f64::max);
-    if scale_ref == 0.0 {
-        return vec![0; n];
-    }
-    let mult = ((1u64 << 45) as f64) / scale_ref;
-    let mut out = vec![2u8; n];
-    for i in 0..n {
-        let lin_i = (c.linear[i] * mult).trunc() as i128;
-        // Over-approximate pos (ceil) and neg (floor) by +/- 16 ulps for strict soundness.
-        let pos_i = (pos[i] * mult).ceil() as i128 + 16;
-        let neg_i = (neg[i] * mult).floor() as i128 - 16;
-        out[i] = linear_persist(lin_i, pos_i.max(0), neg_i.min(0));
-    }
-    out
-}
 
 fn heats(rows: impl Iterator<Item = f64>) -> Vec<f64> {
     let mut squares: Vec<f64> = rows.filter(|&s| s > 0.).collect();
@@ -1534,17 +1228,28 @@ fn dual_decomposition_pubo(
     (raw_bound, best_qd, best_hd)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn solve(
-    n: usize,
-    constant: f64,
-    linear: &[(usize, f64)],
-    quadratic: &[Edge],
-    terms: &[Term],
-    sense: &str,
-    shots: usize,
-    seed: u64,
-) -> Result<Value> {
+pub struct QuboConfig<'a> {
+    pub n: usize,
+    pub constant: f64,
+    pub linear: &'a [(usize, f64)],
+    pub quadratic: &'a [Edge],
+    pub terms: &'a [Term],
+    pub sense: &'a str,
+    pub shots: usize,
+    pub seed: u64,
+}
+
+pub fn solve(cfg: &QuboConfig<'_>) -> Result<Value> {
+    let &QuboConfig {
+        n,
+        constant,
+        linear,
+        quadratic,
+        terms,
+        sense,
+        shots,
+        seed,
+    } = cfg;
     let c = canonicalize(n, constant, linear, quadratic, terms, sense)?;
     let mut answer = vec![0u8; n];
     for (i, &w) in c.linear.iter().enumerate() {
@@ -1639,16 +1344,16 @@ mod tests {
 
     #[test]
     fn qubo_exact_and_min_sense() {
-        let out = solve(
-            2,
-            1.0,
-            &[(0, -2.0), (1, -3.0)],
-            &[(0, 1, 4.0)],
-            &[],
-            "min",
-            100,
-            7,
-        )
+        let out = solve(&QuboConfig {
+            n: 2,
+            constant: 1.0,
+            linear: &[(0, -2.0), (1, -3.0)],
+            quadratic: &[(0, 1, 4.0)],
+            terms: &[],
+            sense: "min",
+            shots: 100,
+            seed: 7,
+        })
         .unwrap();
         assert_eq!(out["best"], -2.0);
         assert_eq!(out["bound"], -2.0);
@@ -1672,7 +1377,17 @@ mod tests {
                 }
             }
         }
-        let out = solve(n, 0.0, &linear, &quad, &[], "max", 100, 1).unwrap();
+        let out = solve(&QuboConfig {
+            n,
+            constant: 0.0,
+            linear: &linear,
+            quadratic: &quad,
+            terms: &[],
+            sense: "max",
+            shots: 100,
+            seed: 1,
+        })
+        .unwrap();
         let best = out["best"].as_f64().unwrap();
         let bound = out["bound"].as_f64().unwrap();
         assert!((bound - best).abs() <= 1e-9, "best={best}, bound={bound}");
@@ -1693,7 +1408,17 @@ mod tests {
                 }
             }
         }
-        let out = solve(n, 0.5, &linear, &quad, &[], "max", 200, 42).unwrap();
+        let out = solve(&QuboConfig {
+            n,
+            constant: 0.5,
+            linear: &linear,
+            quadratic: &quad,
+            terms: &[],
+            sense: "max",
+            shots: 200,
+            seed: 42,
+        })
+        .unwrap();
         assert!(out["proof"]["dual_bound"].is_object());
         assert!(out["bound"].as_f64().unwrap() >= out["best"].as_f64().unwrap());
     }
@@ -1715,34 +1440,34 @@ mod tests {
 
     #[test]
     fn pubo_exhaustive_and_large_dual_bound() {
-        let out = solve(
-            4,
-            0.0,
-            &[(0, 1.0), (1, 1.0), (2, 1.0)],
-            &[],
-            &[(vec![0, 1, 2], -5.0), (vec![1, 2, 3], 3.0)],
-            "max",
-            100,
-            1,
-        )
+        let out = solve(&QuboConfig {
+            n: 4,
+            constant: 0.0,
+            linear: &[(0, 1.0), (1, 1.0), (2, 1.0)],
+            quadratic: &[],
+            terms: &[(vec![0, 1, 2], -5.0), (vec![1, 2, 3], 3.0)],
+            sense: "max",
+            shots: 100,
+            seed: 1,
+        })
         .unwrap();
         assert_eq!(out["proof"], json!({"exhaustive": true}));
         assert_eq!(out["best"], 5.0);
         assert_eq!(out["bound"], 5.0);
         assert_eq!(out["answer"], json!([0, 1, 1, 1]));
 
-        let out2 = solve(
-            24,
-            0.0,
-            &(0..24).map(|i| (i, 1.0)).collect::<Vec<_>>(),
-            &[(0, 1, -2.0)],
-            &(0..20)
-                .map(|i| (vec![i, i + 1, i + 2], -2.0))
-                .collect::<Vec<_>>(),
-            "max",
-            200,
-            9,
-        )
+        let lin2: Vec<_> = (0..24).map(|i| (i, 1.0)).collect();
+        let terms2: Vec<_> = (0..20).map(|i| (vec![i, i + 1, i + 2], -2.0)).collect();
+        let out2 = solve(&QuboConfig {
+            n: 24,
+            constant: 0.0,
+            linear: &lin2,
+            quadratic: &[(0, 1, -2.0)],
+            terms: &terms2,
+            sense: "max",
+            shots: 200,
+            seed: 9,
+        })
         .unwrap();
         assert!(out2["proof"]["dual_bound"].is_object());
         assert!(out2["bound"].as_f64().unwrap() >= out2["best"].as_f64().unwrap());
