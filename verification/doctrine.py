@@ -1,16 +1,16 @@
-"""Automated CI gate enforcing the FAQE Four-Tier Performance Canon and Kani 0.68.0 hygiene.
+"""Automated CI gate enforcing Porismo/Perf-Canon compliance and Kani 0.68.0 hygiene.
 
 Checks run in seconds with only the Python standard library (zero flake, zero timing noise):
 1. Every Markdown relative link in root docs, AGENTS.md, .github/*.md, and docs/**/*.md resolves.
-2. AGENTS.md enforces docs/performance-doctrine.md, docs/adding-algorithms.md, and the Four-Tier Canon.
-3. docs/performance-doctrine.md declares FAQE's Substrate & Domain Profiles and Tiers 0-3.
-4. Cargo.toml enforces the gold-standard release profile (lto = "fat", codegen-units = 1, strip = "symbols").
-5. `#![forbid(unsafe_code)]` holds in rust/lib.rs and every #![no_std] kernel and contract; no SIMD
+2. AGENTS.md binds https://github.com/Porismo/Perf-Canon, declares FAQE's four profiles, and
+   links docs/adding-algorithms.md; no competing local canon/doctrine/rubric file exists.
+3. Cargo.toml enforces the gold-standard release profile (lto = "fat", codegen-units = 1, strip = "symbols").
+4. `#![forbid(unsafe_code)]` holds in rust/lib.rs and every #![no_std] kernel and contract; no SIMD
    intrinsics (`std::arch`, `core::arch`, `#[target_feature]`) or non-archive `pulp` imports appear.
-6. No Rust-1.100-only stdlib methods incompatible with Kani 0.68.0 (nightly-2026-08-21)
+5. No Rust-1.100-only stdlib methods incompatible with Kani 0.68.0 (nightly-2026-08-21)
    appear in src/faqe/native/kernels/*.rs or verification/contracts/*.rs.
-7. No `#[allow(clippy::too_many_arguments)]` debt remains in rust/.
-8. Every registered task in rust/lib.rs has its 3 required deliverables (spec, kernel, contract).
+6. No `#[allow(clippy::too_many_arguments)]` debt remains in rust/.
+7. Every registered task in rust/lib.rs has its 3 required deliverables (spec, kernel, contract).
 """
 
 from __future__ import annotations
@@ -51,34 +51,28 @@ def check_markdown_links() -> list[str]:
 
 def check_agents_and_doctrine() -> list[str]:
     errors: list[str] = []
-    doctrine = ROOT / "docs/performance-doctrine.md"
+    for competing in (
+        "docs/performance-doctrine.md",
+        "docs/performance-rubric.md",
+        "docs/performance-canon.md",
+    ):
+        if (ROOT / competing).exists():
+            errors.append(
+                f"Competing local canon file {competing} must not exist; "
+                "reference https://github.com/Porismo/Perf-Canon in AGENTS.md instead"
+            )
     agents = ROOT / "AGENTS.md"
-    if not doctrine.exists():
-        errors.append("Missing docs/performance-doctrine.md")
-    else:
-        dtext = doctrine.read_text(encoding="utf-8")
-        for marker in (
-            "Tier 0",
-            "Tier 1",
-            "Tier 2",
-            "Tier 3",
-            "Exact-First + Bounded-Tolerance",
-            "Safe-Rust Flat-Arena",
-            "Single-Threaded Core",
-            "Kani + Stdlib Oracle",
-        ):
-            if marker not in dtext:
-                errors.append(
-                    f"docs/performance-doctrine.md missing Canon marker: {marker}"
-                )
     if not agents.exists():
         errors.append("Missing AGENTS.md")
     else:
         text = agents.read_text(encoding="utf-8")
         for req in (
-            "docs/performance-doctrine.md",
+            "https://github.com/Porismo/Perf-Canon",
             "docs/adding-algorithms.md",
-            "Four-Tier Performance Canon",
+            "Exact-First + Bounded-Tolerance",
+            "Safe-Rust Flat-Arena",
+            "Single-Threaded Core",
+            "Kani + Stdlib Oracle",
         ):
             if req not in text:
                 errors.append(f"AGENTS.md must reference {req}")

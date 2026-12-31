@@ -1,5 +1,5 @@
 //! Merged-half-step cached-exponential 2nd-order Strang-splitting 1D MPS TEBD dynamics.
-//! See docs/algorithms/hamiltonian.md and docs/performance-doctrine.md.
+//! See docs/algorithms/hamiltonian.md and https://github.com/Porismo/Perf-Canon.
 use super::{single_pauli_2x2, Local1D, C64};
 use crate::circuit_engine::{Mps, PauliBits};
 use nalgebra::DMatrix;

@@ -7,7 +7,7 @@
 //!   preallocated zero-alloc `apply_eff`, fused 4x4 local bond operator, and Householder QR
 //!   canonicalization; plus merged-half-step cached-expm Strang TEBD.
 //!
-//! See docs/algorithms/hamiltonian.md and docs/performance-doctrine.md.
+//! See docs/algorithms/hamiltonian.md and https://github.com/Porismo/Perf-Canon.
 mod dmrg;
 mod exact;
 mod tebd;

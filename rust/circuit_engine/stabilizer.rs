@@ -1,7 +1,7 @@
 //! Tier 1 Clifford stabilizer simulator: Shooman (1960) / Batcher (1974) 64-way
 //! vertical bit-sliced tableau, Eklundh (1972) 64x64 SWAR transpose, and one-time
 //! canonical F_2 Gaussian elimination affine-subspace sampler.
-//! See docs/algorithms/circuit.md and docs/performance-doctrine.md.
+//! See docs/algorithms/circuit.md and https://github.com/Porismo/Perf-Canon.
 use super::{Circuit, Op, PauliBits, WORDS};
 use crate::kernels::circuit::{
     pauli_mul_phase_word, transpose_64x64, word_cx, word_cz, word_h, word_s, word_sdg,

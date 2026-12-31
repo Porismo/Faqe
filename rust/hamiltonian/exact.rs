@@ -2,7 +2,7 @@
 //! x_mask-coalesced Hermitian pair streaming, real even-Y & complex preallocated Lanczos,
 //! Miller (1952) backward Bessel series, and Tal-Ezer & Kosloff (1984) 2-vector Chebyshev
 //! quantum dynamics with Gershgorin/Lanczos norm-guard fallback.
-//! See docs/algorithms/hamiltonian.md and docs/performance-doctrine.md.
+//! See docs/algorithms/hamiltonian.md and https://github.com/Porismo/Perf-Canon.
 use super::{Term64, C64};
 use crate::circuit_engine::tql2;
 use crate::kernels::hamiltonian::{fwht_inplace, pauli_action};

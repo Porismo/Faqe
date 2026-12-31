@@ -1,7 +1,7 @@
 //! Tier 3 backward Heisenberg Sparse Pauli Propagation: causal light-cone pruning,
 //! zero-hash in-place flat-Vec Clifford updates, compact active-word FxHashMap,
 //! hoisted sin_cos, and O(T) select_nth_unstable_by truncation.
-//! See docs/algorithms/circuit.md and docs/performance-doctrine.md.
+//! See docs/algorithms/circuit.md and https://github.com/Porismo/Perf-Canon.
 use super::{Circuit, CompactPauli, FxHashMap, Op, PauliBits, WORDS};
 use crate::kernels::circuit::{
     conjugate_cx, conjugate_cz, conjugate_h, conjugate_s, conjugate_sdg, pauli_mul_phase,

@@ -1,7 +1,7 @@
 //! Tier 4 1D Matrix Product State simulator: qubit-to-site permutation tracking,
 //! direct 2-site theta construction, Householder QR right-canonicalization,
 //! O(chi) Born sampling, and truncated Pauli contractions.
-//! See docs/algorithms/circuit.md and docs/performance-doctrine.md.
+//! See docs/algorithms/circuit.md and https://github.com/Porismo/Perf-Canon.
 use super::statevector::{gate_1q_matrix, gate_2q_matrix};
 use super::svd::SvdWorkspace;
 use super::{Circuit, Op, PauliBits, C64, MAX_MPS_QUBITS};

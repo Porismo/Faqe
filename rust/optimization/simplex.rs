@@ -1,7 +1,7 @@
 //! Two-Phase Bounded-Variable Revised Simplex (Dantzig 1955 / Wagner 1958) with
 //! basis dimension `m`, sparse-row LU + product-form eta-file updates, and Harris (1973)
 //! two-pass stable ratio test.
-//! See docs/algorithms/ilp.md and docs/performance-doctrine.md.
+//! See docs/algorithms/ilp.md and https://github.com/Porismo/Perf-Canon.
 use super::ilp::Canonical;
 
 const SIMPLEX_ROW_LIMIT: usize = 512;

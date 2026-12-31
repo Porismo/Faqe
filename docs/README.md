@@ -14,7 +14,7 @@ Everything about FAQE beyond the [README](../README.md), one page per purpose.
 - [Methods](methods.md): how each comparison is computed.
 - [Algorithms](algorithms/): inputs, guarantees and evidence for each solver.
 - [Adding algorithms](adding-algorithms.md): the standard every solver meets.
-- [Performance doctrine](performance-doctrine.md): four-tier Performance Canon (ten structural laws, profiles, and workflow) governing every solver.
+- [Performance canon](https://github.com/Porismo/Perf-Canon): the single Porismo Performance Canon governing every solver (FAQE's declared profiles live in [AGENTS.md](../AGENTS.md)).
 
 ## Results
 

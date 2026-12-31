@@ -1,7 +1,7 @@
 //! Hammer-Hansen-Simeone (1984) + Picard-Queyranne (1980) QPBO roof-duality max-flow
 //! and Hammer-Rudeanu (1968) first-order discrete-derivative persistency fixing.
 //! Shared by QUBO/PUBO (`qubo.rs`).
-//! See docs/algorithms/qubo.md and docs/performance-doctrine.md.
+//! See docs/algorithms/qubo.md and https://github.com/Porismo/Perf-Canon.
 use super::flow::Dinic;
 use super::qubo::Canonical;
 use crate::kernels::qubo::linear_persist;

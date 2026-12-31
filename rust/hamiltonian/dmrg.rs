@@ -1,6 +1,6 @@
 //! Zero-allocation 1D nearest-neighbor MPS DMRG (real f64 even-Y fast path and complex C64)
 //! with fused 4x4 local bond operators, preallocated environments, and Householder QR sweeps.
-//! See docs/algorithms/hamiltonian.md and docs/performance-doctrine.md.
+//! See docs/algorithms/hamiltonian.md and https://github.com/Porismo/Perf-Canon.
 use super::exact::{dot_c, dot_r, norm_c, norm_r};
 use super::{single_pauli_2x2, Local1D, C64};
 use crate::circuit_engine::{tql2, Site};

@@ -7,7 +7,7 @@
 //!   SCC tractable fast paths
 //! - Weight-stratified OLL MaxSAT with exact synchronized RUP + comparator-cascade proofs.
 //!
-//! See docs/algorithms/sat.md and docs/performance-doctrine.md.
+//! See docs/algorithms/sat.md and https://github.com/Porismo/Perf-Canon.
 mod cdcl;
 use crate::kernels::sat::{inspect_clause, lit_value, pack_lit, unpack_lit, ClauseStatus};
 use anyhow::{ensure, Result};

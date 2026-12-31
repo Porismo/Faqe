@@ -1,6 +1,6 @@
 //! Tier 2 exact statevector simulator: peephole gate fusion (`CX; Rz; CX -> Rzz`
 //! and adjacent 1q fusion), branchless strided 1q/2q kernels, and batched Born sampling.
-//! See docs/algorithms/circuit.md and docs/performance-doctrine.md.
+//! See docs/algorithms/circuit.md and https://github.com/Porismo/Perf-Canon.
 use super::{Circuit, Op, PauliBits, C64, MAX_STATEVECTOR_QUBITS};
 use crate::kernels::hamiltonian::fwht_inplace;
 use crate::random::Pcg;

@@ -1,6 +1,6 @@
 //! Sparse O(nnz(ERI)) signed Heat-Bath lookup tables, incremental (n-1)-mask
 //! excitation-indexed SoA CSR Selected CI (HCI), and candidate generator.
-//! See docs/algorithms/chemistry.md and docs/performance-doctrine.md.
+//! See docs/algorithms/chemistry.md and https://github.com/Porismo/Perf-Canon.
 use super::davidson::{davidson_solve, DavidsonOpts};
 use super::general::{Det, FxHashMap, Hamiltonian};
 use crate::kernels::chemistry::{double_phase, single_phase};

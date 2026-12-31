@@ -7,7 +7,7 @@
 //! - Warm-start Olsen (1990) orthogonalized Davidson eigensolver with preallocated scratch
 //! - Zero-allocation streaming FCIDUMP parser and division-free Gosper enumeration.
 //!
-//! See docs/algorithms/chemistry.md and docs/performance-doctrine.md.
+//! See docs/algorithms/chemistry.md and https://github.com/Porismo/Perf-Canon.
 use super::fci::solve_fci_direct;
 use super::hci::{generate_connected, HciMatrix, HeatBathTables};
 use crate::kernels::chemistry::{double_phase, excitation_degree, next_combination, single_phase};

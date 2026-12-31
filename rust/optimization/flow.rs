@@ -1,6 +1,6 @@
 //! Shared Dinic maximum-flow engine with dead-end level pruning and residual cut closures,
 //! powering QPBO roof-duality extraction for QUBO and signed MaxCut.
-//! See docs/algorithms/qubo.md and docs/performance-doctrine.md.
+//! See docs/algorithms/qubo.md and https://github.com/Porismo/Perf-Canon.
 use std::collections::VecDeque;
 
 #[derive(Copy, Clone)]

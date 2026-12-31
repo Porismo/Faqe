@@ -4,7 +4,7 @@
 //! retained singular vectors).
 //!
 //! Pure safe Rust (`#![forbid(unsafe_code)]`), no SIMD, no external solver dependencies.
-//! See docs/performance-doctrine.md (Tier 1 / Tier 2, Law 8).
+//! See https://github.com/Porismo/Perf-Canon (Tier 1 / Tier 2, Law 8).
 
 use super::C64;
 

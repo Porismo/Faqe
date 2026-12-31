@@ -11,7 +11,7 @@
 //! - Tier 4 (1D MPS <= 128q): Qubit-to-site permutation tracking (halving SWAP SVDs),
 //!   direct `theta` assembly, and single-norm observable evaluation.
 //!
-//! See docs/algorithms/circuit.md and docs/performance-doctrine.md.
+//! See docs/algorithms/circuit.md and https://github.com/Porismo/Perf-Canon.
 mod mps;
 mod pauli;
 mod qasm;
