@@ -1,5 +1,5 @@
 //! Merged-half-step cached-exponential 2nd-order Strang-splitting 1D MPS TEBD dynamics.
-//! See docs/algorithms/hamiltonian.md and docs/performance-doctrine.md.
+//! See docs/algorithms/hamiltonian.md and https://github.com/Porismo/Perf-Canon.
 use super::{single_pauli_2x2, Local1D, C64};
 use crate::circuit_engine::{Mps, PauliBits};
 use nalgebra::DMatrix;
@@ -76,8 +76,8 @@ fn build_cached_gates(
 }
 
 /// Merged-half-step cached-expm 2nd-order Strang TEBD dynamics on 1D nearest-neighbor
-/// Hamiltonians (`n <= 64`): merges interior `even_half * even_half -> even_full` (cutting
-/// SVD count by 33% at identical precision) and evaluates observables with a single norm pass.
+/// Hamiltonians (`n <= 64`) with exact backward causal light-cone pruning (`U^dagger U = I`
+/// outside the observable support cone) and single-norm observable evaluation.
 pub(super) fn tebd_dynamics(
     local: &Local1D,
     times: &[f64],
@@ -99,9 +99,17 @@ pub(super) fn tebd_dynamics(
     let even_full = build_cached_gates(&bond_hs, (0..(n - 1)).step_by(2), dt);
     let odd_full = build_cached_gates(&bond_hs, (1..(n - 1)).step_by(2), dt);
 
+    type GateLayer = Vec<(usize, [[C64; 4]; 4])>;
+    enum Event {
+        Layer(usize),
+        Measure(usize),
+    }
+
+    let mut layers: Vec<GateLayer> = vec![even_half, even_full, odd_full];
+    let mut events: Vec<Event> = Vec::new();
+
     let mut order: Vec<usize> = (0..times.len()).collect();
     order.sort_by(|&a, &b| times[a].total_cmp(&times[b]));
-    let mut values = vec![0.0; times.len()];
     let mut cur_t = 0.0;
 
     for i in order {
@@ -110,41 +118,89 @@ pub(super) fn tebd_dynamics(
         // Count full dt steps so we can merge interior even_half layers (33% fewer SVDs!).
         let full_steps = ((rem + 1e-12) / dt).floor() as usize;
         if full_steps > 0 {
-            for &(b, u) in &even_half {
-                mps.apply_adjacent_2q(b, u);
-            }
+            events.push(Event::Layer(0));
             for step in 0..full_steps {
-                for &(b, u) in &odd_full {
-                    mps.apply_adjacent_2q(b, u);
-                }
+                events.push(Event::Layer(2));
                 if step + 1 < full_steps {
-                    for &(b, u) in &even_full {
-                        mps.apply_adjacent_2q(b, u);
-                    }
+                    events.push(Event::Layer(1));
                 } else {
-                    for &(b, u) in &even_half {
-                        mps.apply_adjacent_2q(b, u);
-                    }
+                    events.push(Event::Layer(0));
                 }
             }
             rem = (rem - (full_steps as f64) * dt).max(0.0);
         }
         if rem > 1e-12 {
-            let rem_eh = build_cached_gates(&bond_hs, (0..(n - 1)).step_by(2), 0.5 * rem);
-            let rem_of = build_cached_gates(&bond_hs, (1..(n - 1)).step_by(2), rem);
-            for &(b, u) in &rem_eh {
-                mps.apply_adjacent_2q(b, u);
-            }
-            for &(b, u) in &rem_of {
-                mps.apply_adjacent_2q(b, u);
-            }
-            for &(b, u) in &rem_eh {
-                mps.apply_adjacent_2q(b, u);
-            }
+            let rem_eh = layers.len();
+            layers.push(build_cached_gates(
+                &bond_hs,
+                (0..(n - 1)).step_by(2),
+                0.5 * rem,
+            ));
+            let rem_of = layers.len();
+            layers.push(build_cached_gates(&bond_hs, (1..(n - 1)).step_by(2), rem));
+            events.push(Event::Layer(rem_eh));
+            events.push(Event::Layer(rem_of));
+            events.push(Event::Layer(rem_eh));
         }
         cur_t = target_t;
-        values[i] = mps.expectation_sum(obs);
+        events.push(Event::Measure(i));
     }
+
+    // Exact backward causal light-cone (Tier 0 dissolution): any 2-qubit gate whose sites
+    // never touch the backward support of any future observable cancels identically (`U^H U = I`).
+    let mut obs_mask = [0u64; 2];
+    for (_, p) in obs {
+        obs_mask[0] |= p.x[0] | p.z[0];
+        obs_mask[1] |= p.x[1] | p.z[1];
+    }
+    let bit_set = |mask: &[u64; 2], q: usize| -> bool { (mask[q >> 6] >> (q & 63)) & 1 != 0 };
+    let set_bit = |mask: &mut [u64; 2], q: usize| {
+        mask[q >> 6] |= 1u64 << (q & 63);
+    };
+
+    let mut active_bonds: Vec<Vec<bool>> = vec![Vec::new(); events.len()];
+    let mut support = [0u64; 2];
+    for idx in (0..events.len()).rev() {
+        match events[idx] {
+            Event::Measure(_) => {
+                support[0] |= obs_mask[0];
+                support[1] |= obs_mask[1];
+            }
+            Event::Layer(lid) => {
+                let layer = &layers[lid];
+                let mut flags = vec![false; layer.len()];
+                let mut next_support = support;
+                for (g_idx, &(b, _)) in layer.iter().enumerate() {
+                    if bit_set(&support, b) || bit_set(&support, b + 1) {
+                        flags[g_idx] = true;
+                        set_bit(&mut next_support, b);
+                        set_bit(&mut next_support, b + 1);
+                    }
+                }
+                support = next_support;
+                active_bonds[idx] = flags;
+            }
+        }
+    }
+
+    let mut values = vec![0.0; times.len()];
+    for (idx, ev) in events.iter().enumerate() {
+        match *ev {
+            Event::Layer(lid) => {
+                let layer = &layers[lid];
+                let flags = &active_bonds[idx];
+                for (g_idx, &(b, u)) in layer.iter().enumerate() {
+                    if flags[g_idx] {
+                        mps.apply_adjacent_2q(b, u);
+                    }
+                }
+            }
+            Event::Measure(t_idx) => {
+                values[t_idx] = mps.expectation_sum(obs);
+            }
+        }
+    }
+
     let l1_obs: f64 = obs.iter().map(|(c, _)| c.abs()).sum();
     let err = 2.0 * l1_obs * mps.discarded_weight.sqrt();
     (values, err)

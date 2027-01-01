@@ -1,6 +1,6 @@
 //! Knowles-Handy (1984) / Olsen et al. (1988) alpha-beta string-factorized
 //! matrix-free Direct FCI solver.
-//! See docs/algorithms/chemistry.md and docs/performance-doctrine.md.
+//! See docs/algorithms/chemistry.md and https://github.com/Porismo/Perf-Canon.
 use super::davidson::{davidson_solve, DavidsonOpts};
 use super::general::{Det, Hamiltonian};
 use crate::kernels::chemistry::{double_phase, single_phase};

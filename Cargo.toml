@@ -39,4 +39,6 @@ name = "rcs-audit"
 path = "verification/rcs.rs"
 
 [profile.release]
+lto = "fat"
+codegen-units = 1
 strip = "symbols"

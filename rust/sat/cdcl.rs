@@ -1,7 +1,7 @@
 //! Flat-arena, inline-blocker two-watched-literal CDCL solver with zero-dereference
 //! binary watches, O(log V) indexed binary-heap VSIDS, recursive 1-UIP minimization,
 //! LBD learned-clause reduction, and synchronized RUP proof buffer.
-//! See docs/algorithms/sat.md and docs/performance-doctrine.md.
+//! See docs/algorithms/sat.md and https://github.com/Porismo/Perf-Canon.
 use super::{luby, BINARY_REF, PROOF_STEP_CAP};
 use crate::kernels::sat::{pack_lit, packed_lit_value, unpack_lit};
 

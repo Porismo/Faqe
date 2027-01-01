@@ -1,6 +1,6 @@
 //! Zero-copy streaming OpenQASM 2.0 parser, angle expression evaluator,
 //! and exact Clifford rotation folding.
-//! See docs/algorithms/circuit.md and docs/performance-doctrine.md.
+//! See docs/algorithms/circuit.md and https://github.com/Porismo/Perf-Canon.
 use super::{Circuit, Op, MAX_GATES, MAX_QUBITS};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;

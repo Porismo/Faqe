@@ -2,7 +2,7 @@
 
 //! Allocation-free 64-qubit Pauli string basis action and Fino-Algazi (1976) in-place
 //! Fast Walsh-Hadamard Transform (FWHT) for O(n * 2^n) diagonal Pauli-Z evaluation.
-//! See docs/algorithms/hamiltonian.md and docs/performance-doctrine.md.
+//! See docs/algorithms/hamiltonian.md and https://github.com/Porismo/Perf-Canon.
 
 /// Apply the Pauli string encoded by `(x_mask, z_mask)` (per qubit: `(0,0)=I, (1,0)=X,
 /// (0,1)=Z, (1,1)=Y`) to computational basis state `ket`.

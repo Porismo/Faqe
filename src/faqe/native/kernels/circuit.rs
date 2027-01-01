@@ -3,7 +3,7 @@
 //! Allocation-free symplectic Pauli multiplication, Shooman (1960) / Batcher (1974)
 //! 64-way bit-sliced Clifford conjugation, and Eklundh (1972) 6-stage SWAR bit-matrix
 //! transpose primitives shared by the stabilizer and Sparse Pauli Propagation engines.
-//! See docs/algorithms/circuit.md and docs/performance-doctrine.md.
+//! See docs/algorithms/circuit.md and https://github.com/Porismo/Perf-Canon.
 
 /// Phase exponent `e` in `0..4` such that `P(x1, z1) * P(x2, z2) = i^e * P(x1^x2, z1^z2)`,
 /// where `(0,0)=I, (1,0)=X, (0,1)=Z, (1,1)=Y`.

@@ -1,8 +1,9 @@
 //! Tier 4 1D Matrix Product State simulator: qubit-to-site permutation tracking,
 //! direct 2-site theta construction, Householder QR right-canonicalization,
 //! O(chi) Born sampling, and truncated Pauli contractions.
-//! See docs/algorithms/circuit.md and docs/performance-doctrine.md.
+//! See docs/algorithms/circuit.md and https://github.com/Porismo/Perf-Canon.
 use super::statevector::{gate_1q_matrix, gate_2q_matrix};
+use super::svd::SvdWorkspace;
 use super::{Circuit, Op, PauliBits, C64, MAX_MPS_QUBITS};
 use crate::random::Pcg;
 use anyhow::{ensure, Result};
@@ -28,6 +29,34 @@ pub(crate) struct Mps {
     q2s: Vec<usize>,
     /// Physical MPS site `s` currently holds logical qubit `s2q[s]`.
     s2q: Vec<usize>,
+    /// Reusable zero-allocation scratch buffers for 2-qubit contraction & SVD.
+    raw_buf: Vec<C64>,
+    theta_buf: Vec<C64>,
+    svd: SvdWorkspace,
+}
+
+#[inline]
+fn gemm_col_major(m: usize, k: usize, n: usize, a: &[C64], b: &[C64], out: &mut [C64]) {
+    let zero = C64::new(0.0, 0.0);
+    out[..m * n].fill(zero);
+    for c in 0..n {
+        let b_col = &b[c * k..(c + 1) * k];
+        let o_col = &mut out[c * m..(c + 1) * m];
+        for p in 0..k {
+            let bp = b_col[p];
+            let br = bp.re;
+            let bi = bp.im;
+            if br == 0.0 && bi == 0.0 {
+                continue;
+            }
+            let a_col = &a[p * m..(p + 1) * m];
+            for r in 0..m {
+                let x = a_col[r];
+                o_col[r].re += x.re * br - x.im * bi;
+                o_col[r].im += x.re * bi + x.im * br;
+            }
+        }
+    }
 }
 
 impl Mps {
@@ -43,38 +72,76 @@ impl Mps {
                 ],
             });
         }
+        let max_theta = (2 * max_bond).max(4);
         Self {
             sites,
             max_bond,
             discarded_weight: 0.0,
             q2s: (0..n).collect(),
             s2q: (0..n).collect(),
+            raw_buf: Vec::with_capacity(4 * max_bond * max_bond),
+            theta_buf: Vec::with_capacity(max_theta * max_theta),
+            svd: SvdWorkspace::new(max_theta),
         }
     }
 
     pub(crate) fn apply_1q(&mut self, q: usize, u: [[C64; 2]; 2]) {
         let site_idx = self.q2s[q];
-        let s = &mut self.sites[site_idx];
-        let a0 = &s.data[0];
-        let a1 = &s.data[1];
-        let b0 = a0 * u[0][0] + a1 * u[0][1];
-        let b1 = a0 * u[1][0] + a1 * u[1][1];
-        s.data = [b0, b1];
+        let [ref mut d0, ref mut d1] = self.sites[site_idx].data;
+        let s0 = d0.as_mut_slice();
+        let s1 = d1.as_mut_slice();
+        let u00 = u[0][0];
+        let u01 = u[0][1];
+        let u10 = u[1][0];
+        let u11 = u[1][1];
+        for (a0, a1) in s0.iter_mut().zip(s1.iter_mut()) {
+            let x0 = *a0;
+            let x1 = *a1;
+            *a0 = x0 * u00 + x1 * u01;
+            *a1 = x0 * u10 + x1 * u11;
+        }
     }
 
-    /// Apply a 2-qubit unitary `u` to adjacent physical sites `(i, i+1)` and SVD-truncate.
-    /// Accumulates directly into `theta` (eliminating 4 intermediate `DMatrix` allocations).
+    /// Apply a 2-qubit unitary `u` to adjacent physical sites `(i, i+1)` and SVD-truncate
+    /// using zero-allocation flat GEMM + Chan R-SVD / truncated-backtransform complex SVD.
     pub(crate) fn apply_adjacent_2q(&mut self, i: usize, u: [[C64; 4]; 4]) {
         let chi_l = self.sites[i].chi_l;
+        let chi_m = self.sites[i].chi_r;
         let chi_r = self.sites[i + 1].chi_r;
+        let blk = chi_l * chi_r;
+        let zero = C64::new(0.0, 0.0);
 
-        let t00 = &self.sites[i].data[0] * &self.sites[i + 1].data[0];
-        let t01 = &self.sites[i].data[0] * &self.sites[i + 1].data[1];
-        let t10 = &self.sites[i].data[1] * &self.sites[i + 1].data[0];
-        let t11 = &self.sites[i].data[1] * &self.sites[i + 1].data[1];
-        let raw = [&t00, &t01, &t10, &t11];
+        self.raw_buf.resize(4 * blk, zero);
+        {
+            let a0 = self.sites[i].data[0].as_slice();
+            let a1 = self.sites[i].data[1].as_slice();
+            let b0 = self.sites[i + 1].data[0].as_slice();
+            let b1 = self.sites[i + 1].data[1].as_slice();
+            gemm_col_major(chi_l, chi_m, chi_r, a0, b0, &mut self.raw_buf[0..blk]);
+            gemm_col_major(chi_l, chi_m, chi_r, a0, b1, &mut self.raw_buf[blk..2 * blk]);
+            gemm_col_major(
+                chi_l,
+                chi_m,
+                chi_r,
+                a1,
+                b0,
+                &mut self.raw_buf[2 * blk..3 * blk],
+            );
+            gemm_col_major(
+                chi_l,
+                chi_m,
+                chi_r,
+                a1,
+                b1,
+                &mut self.raw_buf[3 * blk..4 * blk],
+            );
+        }
 
-        let mut theta = DMatrix::<C64>::zeros(2 * chi_l, 2 * chi_r);
+        let rows = 2 * chi_l;
+        let cols = 2 * chi_r;
+        self.theta_buf.resize(rows * cols, zero);
+        self.theta_buf[..rows * cols].fill(zero);
+
         for (out_idx, row) in u.iter().enumerate() {
             let s0 = out_idx >> 1;
             let s1 = out_idx & 1;
@@ -82,63 +149,80 @@ impl Mps {
             let c_off = s1 * chi_r;
             for (in_idx, &coeff) in row.iter().enumerate() {
                 if coeff.norm_sqr() > 0.0 {
-                    let src = raw[in_idx];
+                    let src = &self.raw_buf[in_idx * blk..(in_idx + 1) * blk];
                     for c in 0..chi_r {
+                        let dst_col = (c_off + c) * rows + r_off;
+                        let src_col = c * chi_l;
                         for r in 0..chi_l {
-                            theta[(r_off + r, c_off + c)] += src[(r, c)] * coeff;
+                            self.theta_buf[dst_col + r] += src[src_col + r] * coeff;
                         }
                     }
                 }
             }
         }
 
-        let svd = theta.svd(true, true);
-        let u_mat = svd.u.expect("SVD computes U");
-        let vt_mat = svd.v_t.expect("SVD computes V^T");
-        let svals = &svd.singular_values;
+        let (keep, disc) = self.svd.compute_truncated(
+            rows,
+            cols,
+            &self.theta_buf[..rows * cols],
+            self.max_bond,
+            1e-13,
+        );
+        self.discarded_weight += disc;
 
-        let mut keep = 0usize;
-        for &sv in svals.iter() {
-            if sv > 1e-13 && keep < self.max_bond {
-                keep += 1;
-            }
-        }
-        keep = keep.max(1);
-        for &sv in svals.iter().skip(keep) {
-            self.discarded_weight += sv * sv;
-        }
-        let kept_norm: f64 = svals.iter().take(keep).map(|s| s * s).sum::<f64>().sqrt();
+        let kept_norm: f64 = self.svd.svals[..keep]
+            .iter()
+            .map(|s| s * s)
+            .sum::<f64>()
+            .sqrt();
         let inv_norm = if kept_norm > 1e-15 {
             1.0 / kept_norm
         } else {
             1.0
         };
 
-        let mut l0 = DMatrix::<C64>::zeros(chi_l, keep);
-        let mut l1 = DMatrix::<C64>::zeros(chi_l, keep);
-        let mut r0 = DMatrix::<C64>::zeros(keep, chi_r);
-        let mut r1 = DMatrix::<C64>::zeros(keep, chi_r);
+        // Reuse existing site buffers in-place whenever bond dimension is unchanged!
+        if self.sites[i].chi_r != keep {
+            self.sites[i].chi_r = keep;
+            self.sites[i].data = [
+                DMatrix::<C64>::zeros(chi_l, keep),
+                DMatrix::<C64>::zeros(chi_l, keep),
+            ];
+        }
+        if self.sites[i + 1].chi_l != keep {
+            self.sites[i + 1].chi_l = keep;
+            self.sites[i + 1].data = [
+                DMatrix::<C64>::zeros(keep, chi_r),
+                DMatrix::<C64>::zeros(keep, chi_r),
+            ];
+        }
+
+        let [ref mut l0_m, ref mut l1_m] = self.sites[i].data;
+        let l0 = l0_m.as_mut_slice();
+        let l1 = l1_m.as_mut_slice();
         for k in 0..keep {
-            let sq = (svals[k] * inv_norm).sqrt();
+            let sq = (self.svd.svals[k] * inv_norm).sqrt();
+            let u_col = k * rows;
+            let l_col = k * chi_l;
             for r in 0..chi_l {
-                l0[(r, k)] = u_mat[(r, k)] * sq;
-                l1[(r, k)] = u_mat[(chi_l + r, k)] * sq;
-            }
-            for c in 0..chi_r {
-                r0[(k, c)] = vt_mat[(k, c)] * sq;
-                r1[(k, c)] = vt_mat[(k, chi_r + c)] * sq;
+                l0[l_col + r] = self.svd.u[u_col + r] * sq;
+                l1[l_col + r] = self.svd.u[u_col + chi_l + r] * sq;
             }
         }
-        self.sites[i] = Site {
-            chi_l,
-            chi_r: keep,
-            data: [l0, l1],
-        };
-        self.sites[i + 1] = Site {
-            chi_l: keep,
-            chi_r,
-            data: [r0, r1],
-        };
+
+        let [ref mut r0_m, ref mut r1_m] = self.sites[i + 1].data;
+        let r0 = r0_m.as_mut_slice();
+        let r1 = r1_m.as_mut_slice();
+        for c in 0..chi_r {
+            let dst = c * keep;
+            let vh0 = c * keep;
+            let vh1 = (chi_r + c) * keep;
+            for k in 0..keep {
+                let sq = (self.svd.svals[k] * inv_norm).sqrt();
+                r0[dst + k] = self.svd.vh[vh0 + k] * sq;
+                r1[dst + k] = self.svd.vh[vh1 + k] * sq;
+            }
+        }
     }
 
     fn swap_physical(&mut self, i: usize, swap_m: [[C64; 4]; 4]) {
@@ -236,7 +320,8 @@ impl Mps {
     }
 
     /// Evaluate `<psi | P | psi>` on a right-canonical normalized MPS, stopping at the
-    /// rightmost active physical site (all trailing sites contract to `I`!).
+    /// rightmost active physical site (all trailing sites contract to `I`!) using reusable
+    /// flat scratch buffers with zero per-site `DMatrix` allocations.
     fn expectation_pauli_rc(&self, p: &PauliBits) -> f64 {
         let mut last_active = None;
         for site_idx in (0..self.sites.len()).rev() {
@@ -249,37 +334,148 @@ impl Mps {
         let Some(end) = last_active else {
             return 1.0;
         };
-        let mut env = DMatrix::from_element(1, 1, C64::new(1.0, 0.0));
-        for site_idx in 0..=end {
-            let site = &self.sites[site_idx];
-            let (px, pz) = p.get(self.s2q[site_idx]);
-            let mut next_env = DMatrix::<C64>::zeros(site.chi_r, site.chi_r);
-            match (px, pz) {
-                (false, false) => {
-                    next_env += site.data[0].adjoint() * &env * &site.data[0];
-                    next_env += site.data[1].adjoint() * &env * &site.data[1];
-                }
-                (false, true) => {
-                    next_env += site.data[0].adjoint() * &env * &site.data[0];
-                    next_env -= site.data[1].adjoint() * &env * &site.data[1];
-                }
-                (true, false) => {
-                    next_env += site.data[0].adjoint() * &env * &site.data[1];
-                    next_env += site.data[1].adjoint() * &env * &site.data[0];
-                }
-                (true, true) => {
-                    next_env +=
-                        (site.data[0].adjoint() * &env * &site.data[1]) * C64::new(0.0, -1.0);
-                    next_env +=
-                        (site.data[1].adjoint() * &env * &site.data[0]) * C64::new(0.0, 1.0);
+        let zero = C64::new(0.0, 0.0);
+        let cap = (self.max_bond * self.max_bond).max(1);
+        let mut env = Vec::with_capacity(cap);
+        let mut tmp = Vec::with_capacity(cap);
+        let mut next_env = Vec::with_capacity(cap);
+        env.push(C64::new(1.0, 0.0));
+        let mut env_dim = 1usize;
+
+        // Accumulate `next += coeff * bra^H * env * ket` where bra/ket are `chi_l x chi_r` col-major.
+        let accum_transfer = |chi_l: usize,
+                              chi_r: usize,
+                              env_buf: &[C64],
+                              bra: &[C64],
+                              ket: &[C64],
+                              coeff: C64,
+                              tmp_buf: &mut Vec<C64>,
+                              dst: &mut [C64]| {
+            // tmp = env * ket (chi_l x chi_r)
+            tmp_buf.resize(chi_l * chi_r, zero);
+            gemm_col_major(chi_l, chi_l, chi_r, env_buf, ket, tmp_buf);
+            // dst[c2 * chi_r + c1] += coeff * sum_r bra[c1 * chi_l + r].conj() * tmp[c2 * chi_l + r]
+            for c2 in 0..chi_r {
+                let t_col = &tmp_buf[c2 * chi_l..(c2 + 1) * chi_l];
+                let d_col = &mut dst[c2 * chi_r..(c2 + 1) * chi_r];
+                for c1 in 0..chi_r {
+                    let b_col = &bra[c1 * chi_l..(c1 + 1) * chi_l];
+                    let mut acc = zero;
+                    for r in 0..chi_l {
+                        acc += b_col[r].conj() * t_col[r];
+                    }
+                    d_col[c1] += acc * coeff;
                 }
             }
-            env = next_env;
+        };
+
+        for site_idx in 0..=end {
+            let site = &self.sites[site_idx];
+            let chi_l = site.chi_l;
+            let chi_r = site.chi_r;
+            debug_assert_eq!(env_dim, chi_l);
+            let d0 = site.data[0].as_slice();
+            let d1 = site.data[1].as_slice();
+            next_env.resize(chi_r * chi_r, zero);
+            next_env[..chi_r * chi_r].fill(zero);
+            let (px, pz) = p.get(self.s2q[site_idx]);
+            match (px, pz) {
+                (false, false) => {
+                    accum_transfer(
+                        chi_l,
+                        chi_r,
+                        &env,
+                        d0,
+                        d0,
+                        C64::new(1.0, 0.0),
+                        &mut tmp,
+                        &mut next_env,
+                    );
+                    accum_transfer(
+                        chi_l,
+                        chi_r,
+                        &env,
+                        d1,
+                        d1,
+                        C64::new(1.0, 0.0),
+                        &mut tmp,
+                        &mut next_env,
+                    );
+                }
+                (false, true) => {
+                    accum_transfer(
+                        chi_l,
+                        chi_r,
+                        &env,
+                        d0,
+                        d0,
+                        C64::new(1.0, 0.0),
+                        &mut tmp,
+                        &mut next_env,
+                    );
+                    accum_transfer(
+                        chi_l,
+                        chi_r,
+                        &env,
+                        d1,
+                        d1,
+                        C64::new(-1.0, 0.0),
+                        &mut tmp,
+                        &mut next_env,
+                    );
+                }
+                (true, false) => {
+                    accum_transfer(
+                        chi_l,
+                        chi_r,
+                        &env,
+                        d0,
+                        d1,
+                        C64::new(1.0, 0.0),
+                        &mut tmp,
+                        &mut next_env,
+                    );
+                    accum_transfer(
+                        chi_l,
+                        chi_r,
+                        &env,
+                        d1,
+                        d0,
+                        C64::new(1.0, 0.0),
+                        &mut tmp,
+                        &mut next_env,
+                    );
+                }
+                (true, true) => {
+                    accum_transfer(
+                        chi_l,
+                        chi_r,
+                        &env,
+                        d0,
+                        d1,
+                        C64::new(0.0, -1.0),
+                        &mut tmp,
+                        &mut next_env,
+                    );
+                    accum_transfer(
+                        chi_l,
+                        chi_r,
+                        &env,
+                        d1,
+                        d0,
+                        C64::new(0.0, 1.0),
+                        &mut tmp,
+                        &mut next_env,
+                    );
+                }
+            }
+            std::mem::swap(&mut env, &mut next_env);
+            env_dim = chi_r;
         }
         // Remaining sites `end+1..n` are right-canonical, so their right environment is `I`: trace(env)!
         let mut tr = 0.0;
-        for k in 0..env.nrows() {
-            tr += env[(k, k)].re;
+        for k in 0..env_dim {
+            tr += env[k * env_dim + k].re;
         }
         tr
     }
@@ -294,28 +490,57 @@ impl Mps {
     }
 
     /// Exact conditional left-to-right Z-basis Born sampling on a right-canonical MPS
-    /// (`O(chi)` per site per shot since every right environment is `I`!).
+    /// (`O(chi^2)` per site per shot using preallocated L1-resident scratch buffers, zero
+    /// per-shot or per-site heap allocations!).
     fn sample_shots_rc(&self, shots: usize, seed: u64) -> BTreeMap<String, usize> {
         let n = self.sites.len();
         let mut rng = Pcg::new(seed);
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut logical_bits = vec![b'0'; n];
+        let cap = self.max_bond.max(1);
+        let zero = C64::new(0.0, 0.0);
+        let mut left = vec![zero; cap];
+        let mut v0 = vec![zero; cap];
+        let mut v1 = vec![zero; cap];
+
         for _ in 0..shots {
-            let mut left = DMatrix::from_element(1, 1, C64::new(1.0, 0.0));
+            left[0] = C64::new(1.0, 0.0);
             for site_idx in 0..n {
                 let s = &self.sites[site_idx];
-                let v0 = &left * &s.data[0];
-                let v1 = &left * &s.data[1];
-                let p0 = v0.norm_squared();
-                let p1 = v1.norm_squared();
+                let chi_l = s.chi_l;
+                let chi_r = s.chi_r;
+                let d0 = s.data[0].as_slice();
+                let d1 = s.data[1].as_slice();
+                let mut p0 = 0.0f64;
+                let mut p1 = 0.0f64;
+                for c in 0..chi_r {
+                    let off = c * chi_l;
+                    let mut a0 = zero;
+                    let mut a1 = zero;
+                    for r in 0..chi_l {
+                        let lr = left[r];
+                        a0 += lr * d0[off + r];
+                        a1 += lr * d1[off + r];
+                    }
+                    v0[c] = a0;
+                    v1[c] = a1;
+                    p0 += a0.norm_sqr();
+                    p1 += a1.norm_sqr();
+                }
                 let tot = p0 + p1;
                 let logical_q = self.s2q[site_idx];
                 if tot > 0.0 && rng.uniform() * tot < p0 {
                     logical_bits[logical_q] = b'0';
-                    left = v0 / C64::new(p0.sqrt().max(1e-15), 0.0);
+                    let inv = 1.0 / p0.sqrt().max(1e-15);
+                    for c in 0..chi_r {
+                        left[c] = v0[c] * inv;
+                    }
                 } else {
                     logical_bits[logical_q] = b'1';
-                    left = v1 / C64::new(p1.sqrt().max(1e-15), 0.0);
+                    let inv = 1.0 / p1.sqrt().max(1e-15);
+                    for c in 0..chi_r {
+                        left[c] = v1[c] * inv;
+                    }
                 }
             }
             let s = std::str::from_utf8(&logical_bits).unwrap();

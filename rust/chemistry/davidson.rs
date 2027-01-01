@@ -1,7 +1,7 @@
 //! Preallocated, warm-start Olsen (1990) orthogonalized thick-restart Davidson eigensolver
 //! shared by `nitrogen` selected CI (`rust/chemistry.rs`) and general 64-orbital FCI / HCI
 //! (`rust/chemistry/fci.rs`, `rust/chemistry/hci.rs`).
-//! See docs/algorithms/chemistry.md and docs/performance-doctrine.md.
+//! See docs/algorithms/chemistry.md and https://github.com/Porismo/Perf-Canon.
 use nalgebra::DMatrix;
 
 #[derive(Copy, Clone)]

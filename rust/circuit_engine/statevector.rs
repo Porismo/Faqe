@@ -1,7 +1,8 @@
 //! Tier 2 exact statevector simulator: peephole gate fusion (`CX; Rz; CX -> Rzz`
 //! and adjacent 1q fusion), branchless strided 1q/2q kernels, and batched Born sampling.
-//! See docs/algorithms/circuit.md and docs/performance-doctrine.md.
+//! See docs/algorithms/circuit.md and https://github.com/Porismo/Perf-Canon.
 use super::{Circuit, Op, PauliBits, C64, MAX_STATEVECTOR_QUBITS};
+use crate::kernels::hamiltonian::fwht_inplace;
 use crate::random::Pcg;
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
@@ -406,25 +407,24 @@ fn fuse_ops_for_statevector(n: usize, ops: &[Op]) -> Vec<FusedOp> {
         i += 1;
     }
 
-    // Pass 2: defer and fuse adjacent 1q gates per qubit until a 2q gate touches that qubit.
-    type Pending1q = Option<(Op, [[C64; 2]; 2], usize)>;
+    // Pass 2: fuse consecutive 1q gates per qubit by pulling later commuting 1q gates
+    // forward into the first slot on that qubit, preserving contiguous 2q diagonal and
+    // low-qubit gate layers intact for Tier 0/2 cache-blocked execution.
+    type Pending1q = Option<(usize, [[C64; 2]; 2])>;
     let mut pending: Vec<Pending1q> = vec![None; n];
     let mut out = Vec::with_capacity(pass1.len());
-    let flush = |q: usize, pending: &mut [Pending1q], out: &mut Vec<FusedOp>| {
-        if let Some((first_op, mat, count)) = pending[q].take() {
-            if count == 1 {
-                out.push(FusedOp::Single(first_op));
-            } else {
-                out.push(FusedOp::Fused1q(q, mat));
-            }
-        }
-    };
     for op in pass1 {
         if let Some((q, m)) = gate_1q_matrix(op) {
             match pending[q] {
-                None => pending[q] = Some((op, m, 1)),
-                Some((first_op, cur, cnt)) => {
-                    pending[q] = Some((first_op, mul_2x2(m, cur), cnt + 1));
+                None => {
+                    let slot = out.len();
+                    out.push(FusedOp::Single(op));
+                    pending[q] = Some((slot, m));
+                }
+                Some((slot, cur)) => {
+                    let fused_m = mul_2x2(m, cur);
+                    out[slot] = FusedOp::Fused1q(q, fused_m);
+                    pending[q] = Some((slot, fused_m));
                 }
             }
         } else {
@@ -437,34 +437,17 @@ fn fuse_ops_for_statevector(n: usize, ops: &[Op]) -> Vec<FusedOp> {
                 | Op::Rzz(a, b, _) => (a, b),
                 _ => unreachable!(),
             };
-            flush(a, &mut pending, &mut out);
-            flush(b, &mut pending, &mut out);
+            pending[a] = None;
+            pending[b] = None;
             out.push(FusedOp::Two(op));
         }
-    }
-    for q in 0..n {
-        flush(q, &mut pending, &mut out);
     }
     out
 }
 
-fn statevector_expect_pauli(state: &[C64], probs: &[f64], p: &PauliBits) -> f64 {
+fn statevector_expect_offdiag_pauli(state: &[C64], p: &PauliBits) -> f64 {
     let xm = p.x[0] as usize;
     let zm = p.z[0] as usize;
-    if xm == 0 {
-        if zm == 0 {
-            return probs.iter().sum();
-        }
-        let mut sum = 0.0;
-        for (ket, &pr) in probs.iter().enumerate() {
-            if (ket & zm).count_ones() & 1 == 0 {
-                sum += pr;
-            } else {
-                sum -= pr;
-            }
-        }
-        return sum;
-    }
     let y_cnt = (xm & zm).count_ones();
     let mut sum = 0.0;
     // Pair `(ket, bra = ket ^ xm)` once each (`ket < bra`), halving work!
@@ -486,6 +469,213 @@ fn statevector_expect_pauli(state: &[C64], probs: &[f64], p: &PauliBits) -> f64 
     sum
 }
 
+const BLOCK_QUBITS: usize = 8;
+const BLOCK_SIZE: usize = 1 << BLOCK_QUBITS;
+
+#[inline]
+fn is_diagonal_fop(fop: &FusedOp) -> Option<Op> {
+    match *fop {
+        FusedOp::Single(op) | FusedOp::Two(op)
+            if matches!(
+                op,
+                Op::Z(_) | Op::S(_) | Op::Sdg(_) | Op::Rz(_, _) | Op::Cz(_, _) | Op::Rzz(_, _, _)
+            ) =>
+        {
+            Some(op)
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_low_fop(fop: &FusedOp) -> bool {
+    match *fop {
+        FusedOp::Single(op) => match op {
+            Op::H(q)
+            | Op::X(q)
+            | Op::Y(q)
+            | Op::Z(q)
+            | Op::S(q)
+            | Op::Sdg(q)
+            | Op::Rx(q, _)
+            | Op::Ry(q, _)
+            | Op::Rz(q, _) => q < BLOCK_QUBITS,
+            _ => false,
+        },
+        FusedOp::Fused1q(q, _) => q < BLOCK_QUBITS,
+        FusedOp::Two(op) => match op {
+            Op::Cx(a, b)
+            | Op::Cz(a, b)
+            | Op::Swap(a, b)
+            | Op::Rxx(a, b, _)
+            | Op::Ryy(a, b, _)
+            | Op::Rzz(a, b, _) => a < BLOCK_QUBITS && b < BLOCK_QUBITS,
+            _ => false,
+        },
+    }
+}
+
+#[inline]
+fn apply_fop(slice: &mut [C64], fop: &FusedOp) {
+    match *fop {
+        FusedOp::Single(op) => apply_1q_fast(slice, op),
+        FusedOp::Fused1q(q, u) => apply_1q_mat(slice, q, u),
+        FusedOp::Two(op) => apply_2q_fast(slice, op),
+    }
+}
+
+struct CrossDiagGate {
+    lo_q: usize,
+    hi_bit: usize,
+    p0_0: C64,
+    p1_0: C64,
+    p0_1: C64,
+    p1_1: C64,
+}
+
+#[inline]
+fn shift_hi_diag_op(op: Op) -> Op {
+    match op {
+        Op::Z(q) => Op::Z(q - BLOCK_QUBITS),
+        Op::S(q) => Op::S(q - BLOCK_QUBITS),
+        Op::Sdg(q) => Op::Sdg(q - BLOCK_QUBITS),
+        Op::Rz(q, t) => Op::Rz(q - BLOCK_QUBITS, t),
+        Op::Cz(a, b) => Op::Cz(a - BLOCK_QUBITS, b - BLOCK_QUBITS),
+        Op::Rzz(a, b, t) => Op::Rzz(a - BLOCK_QUBITS, b - BLOCK_QUBITS, t),
+        _ => unreachable!(),
+    }
+}
+
+/// Tier 0 + Tier 2 factorized `hi ⊗ lo` diagonal-block execution fused with trailing
+/// low-qubit (`q < 8`) gates in a single L1-cache-blocked streaming pass over `state`.
+/// Zero per-element `sin_cos()` calls and zero full-statevector auxiliary buffers.
+fn apply_diagonal_and_low_blocked(
+    state: &mut [C64],
+    n: usize,
+    diag_fops: &[FusedOp],
+    trailing_lo_fops: &[FusedOp],
+) {
+    let hi_dim = 1usize << (n - BLOCK_QUBITS);
+    let one = C64::new(1.0, 0.0);
+    let mut lo_base = [one; BLOCK_SIZE];
+    let mut hi_table = vec![one; hi_dim];
+    let mut cross: Vec<CrossDiagGate> = Vec::new();
+    let mut cross_mask = 0u8;
+
+    for fop in diag_fops {
+        let Some(op) = is_diagonal_fop(fop) else {
+            continue;
+        };
+        match op {
+            Op::Z(q) | Op::S(q) | Op::Sdg(q) | Op::Rz(q, _) => {
+                if q < BLOCK_QUBITS {
+                    apply_1q_fast(&mut lo_base, op);
+                } else {
+                    apply_1q_fast(&mut hi_table, shift_hi_diag_op(op));
+                }
+            }
+            Op::Cz(a, b) => {
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                if hi < BLOCK_QUBITS {
+                    apply_2q_fast(&mut lo_base, Op::Cz(lo, hi));
+                } else if lo >= BLOCK_QUBITS {
+                    apply_2q_fast(&mut hi_table, shift_hi_diag_op(Op::Cz(lo, hi)));
+                } else {
+                    cross_mask |= 1u8 << lo;
+                    cross.push(CrossDiagGate {
+                        lo_q: lo,
+                        hi_bit: 1usize << (hi - BLOCK_QUBITS),
+                        p0_0: one,
+                        p1_0: one,
+                        p0_1: one,
+                        p1_1: C64::new(-1.0, 0.0),
+                    });
+                }
+            }
+            Op::Rzz(a, b, t) => {
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                if hi < BLOCK_QUBITS {
+                    apply_2q_fast(&mut lo_base, Op::Rzz(lo, hi, t));
+                } else if lo >= BLOCK_QUBITS {
+                    apply_2q_fast(&mut hi_table, shift_hi_diag_op(Op::Rzz(lo, hi, t)));
+                } else {
+                    let (s, c) = (0.5 * t).sin_cos();
+                    let em = C64::new(c, -s);
+                    let ep = C64::new(c, s);
+                    cross_mask |= 1u8 << lo;
+                    cross.push(CrossDiagGate {
+                        lo_q: lo,
+                        hi_bit: 1usize << (hi - BLOCK_QUBITS),
+                        p0_0: em,
+                        p1_0: ep,
+                        p0_1: ep,
+                        p1_1: em,
+                    });
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let mut chunk = [one; BLOCK_SIZE];
+    for (hi, &hi_p) in hi_table.iter().enumerate() {
+        let base = hi << BLOCK_QUBITS;
+        let slice = &mut state[base..base + BLOCK_SIZE];
+        if cross_mask == 0 {
+            for (amp, &p) in slice.iter_mut().zip(&lo_base) {
+                *amp *= p * hi_p;
+            }
+        } else {
+            let mut c0 = [one; BLOCK_QUBITS];
+            let mut c1 = [one; BLOCK_QUBITS];
+            for cg in &cross {
+                if (hi & cg.hi_bit) == 0 {
+                    c0[cg.lo_q] *= cg.p0_0;
+                    c1[cg.lo_q] *= cg.p1_0;
+                } else {
+                    c0[cg.lo_q] *= cg.p0_1;
+                    c1[cg.lo_q] *= cg.p1_1;
+                }
+            }
+            let first_q = cross_mask.trailing_zeros() as usize;
+            let p0 = c0[first_q] * hi_p;
+            let p1 = c1[first_q] * hi_p;
+            let bit0 = 1usize << first_q;
+            let step0 = bit0 << 1;
+            for b in (0..BLOCK_SIZE).step_by(step0) {
+                for off in 0..bit0 {
+                    chunk[b + off] = lo_base[b + off] * p0;
+                    chunk[b + bit0 + off] = lo_base[b + bit0 + off] * p1;
+                }
+            }
+            let mut rem = cross_mask & !(1u8 << first_q);
+            while rem != 0 {
+                let q = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let q0 = c0[q];
+                let q1 = c1[q];
+                let bit = 1usize << q;
+                let step = bit << 1;
+                for b in (0..BLOCK_SIZE).step_by(step) {
+                    let (lo_s, hi_s) = chunk[b..b + step].split_at_mut(bit);
+                    for a0 in lo_s {
+                        *a0 *= q0;
+                    }
+                    for a1 in hi_s {
+                        *a1 *= q1;
+                    }
+                }
+            }
+            for (amp, &p) in slice.iter_mut().zip(&chunk) {
+                *amp *= p;
+            }
+        }
+        for fop in trailing_lo_fops {
+            apply_fop(slice, fop);
+        }
+    }
+}
+
 pub(super) fn run_statevector(
     circuit: &Circuit,
     obs: Option<&[(f64, PauliBits)]>,
@@ -498,32 +688,145 @@ pub(super) fn run_statevector(
     );
     let dim = 1usize << circuit.n;
     let mut state = vec![C64::new(0.0, 0.0); dim];
-    state[0] = C64::new(1.0, 0.0);
-    let fused = fuse_ops_for_statevector(circuit.n, &circuit.ops);
-    for fop in fused {
-        match fop {
-            FusedOp::Single(op) => apply_1q_fast(&mut state, op),
-            FusedOp::Fused1q(q, u) => apply_1q_mat(&mut state, q, u),
-            FusedOp::Two(op) => apply_2q_fast(&mut state, op),
+
+    // Tier 0 leading-Hadamard product-state initialization: if the circuit begins with H on
+    // every qubit, materialize the uniform superposition `|+...>` in ONE pass instead of `n`.
+    let mut ops_start = 0usize;
+    if circuit.ops.len() >= circuit.n {
+        let mut h_mask = 0u32;
+        let mut all_h = true;
+        for &op in &circuit.ops[..circuit.n] {
+            if let Op::H(q) = op {
+                let bit = 1u32 << q;
+                if (h_mask & bit) != 0 {
+                    all_h = false;
+                    break;
+                }
+                h_mask |= bit;
+            } else {
+                all_h = false;
+                break;
+            }
+        }
+        if all_h && h_mask.count_ones() as usize == circuit.n {
+            let amp = C64::new(1.0 / (dim as f64).sqrt(), 0.0);
+            state.fill(amp);
+            ops_start = circuit.n;
+        } else {
+            state[0] = C64::new(1.0, 0.0);
+        }
+    } else {
+        state[0] = C64::new(1.0, 0.0);
+    }
+
+    let fused = fuse_ops_for_statevector(circuit.n, &circuit.ops[ops_start..]);
+    let mut idx = 0usize;
+    while idx < fused.len() {
+        if circuit.n > BLOCK_QUBITS {
+            // Tier 0 + Tier 2: collapse commuting diagonal runs (>= 3 gates) + immediately
+            // following low-qubit (q < 8) gates into ONE L1-cache-blocked streaming pass.
+            let mut diag_end = idx;
+            while diag_end < fused.len() && is_diagonal_fop(&fused[diag_end]).is_some() {
+                diag_end += 1;
+            }
+            if diag_end - idx >= 3 {
+                let mut lo_end = diag_end;
+                while lo_end < fused.len() && is_low_fop(&fused[lo_end]) {
+                    lo_end += 1;
+                }
+                apply_diagonal_and_low_blocked(
+                    &mut state,
+                    circuit.n,
+                    &fused[idx..diag_end],
+                    &fused[diag_end..lo_end],
+                );
+                idx = lo_end;
+                continue;
+            }
+            // Tier 2 (Law 6): L1-cache-block runs of >= 2 consecutive low-qubit (q < 8) gates.
+            let mut lo_end = idx;
+            while lo_end < fused.len() && is_low_fop(&fused[lo_end]) {
+                lo_end += 1;
+            }
+            if lo_end - idx >= 2 {
+                let lo_ops = &fused[idx..lo_end];
+                for base in (0..dim).step_by(BLOCK_SIZE) {
+                    let slice = &mut state[base..base + BLOCK_SIZE];
+                    for fop in lo_ops {
+                        apply_fop(slice, fop);
+                    }
+                }
+                idx = lo_end;
+                continue;
+            }
+        }
+        apply_fop(&mut state, &fused[idx]);
+        idx += 1;
+    }
+
+    // Partition observables into diagonal (xm == 0) vs off-diagonal (xm != 0).
+    let mut diag_terms: Vec<(f64, usize)> = Vec::new();
+    let mut offdiag_terms: Vec<(f64, &PauliBits)> = Vec::new();
+    if let Some(terms) = obs {
+        for (c, p) in terms {
+            if p.x[0] == 0 {
+                diag_terms.push((*c, p.z[0] as usize));
+            } else {
+                offdiag_terms.push((*c, p));
+            }
         }
     }
 
-    // Compute Born probabilities ONCE and reuse for BOTH diagonal observables AND CDF sampling.
-    let mut probs = Vec::with_capacity(dim);
+    // Compute Born CDF (and fuse sparse diagonal Pauli expectations in ONE pass with zero `probs`
+    // buffer; use O(n 2^n) FWHT only when diagonal terms exceed `n`).
+    let use_fwht_obs = diag_terms.len() > circuit.n;
+    let mut probs: Vec<f64> = if use_fwht_obs {
+        Vec::with_capacity(dim)
+    } else {
+        Vec::new()
+    };
     let mut cdf = Vec::with_capacity(dim);
     let mut acc = 0.0;
-    for amp in &state {
-        let pr = amp.norm_sqr();
-        probs.push(pr);
-        acc += pr;
-        cdf.push(acc);
+    let mut diag_sum = 0.0;
+    if use_fwht_obs {
+        for amp in &state {
+            let pr = amp.norm_sqr();
+            probs.push(pr);
+            acc += pr;
+            cdf.push(acc);
+        }
+        fwht_inplace(&mut probs);
+        for &(coeff, zm) in &diag_terms {
+            diag_sum += coeff * probs[zm];
+        }
+    } else if diag_terms.is_empty() {
+        for amp in &state {
+            acc += amp.norm_sqr();
+            cdf.push(acc);
+        }
+    } else {
+        for (ket, amp) in state.iter().enumerate() {
+            let pr = amp.norm_sqr();
+            acc += pr;
+            cdf.push(acc);
+            let mut w = 0.0;
+            for &(coeff, zm) in &diag_terms {
+                w += if (ket & zm).count_ones() & 1 == 0 {
+                    coeff
+                } else {
+                    -coeff
+                };
+            }
+            diag_sum += w * pr;
+        }
     }
 
-    let expectation = obs.map(|terms| {
-        terms
-            .iter()
-            .map(|(c, p)| c * statevector_expect_pauli(&state, &probs, p))
-            .sum::<f64>()
+    let expectation = obs.map(|_| {
+        diag_sum
+            + offdiag_terms
+                .iter()
+                .map(|(c, p)| c * statevector_expect_offdiag_pauli(&state, p))
+                .sum::<f64>()
     });
 
     let mut rng = Pcg::new(seed);

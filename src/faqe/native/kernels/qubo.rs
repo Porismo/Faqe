@@ -67,13 +67,16 @@ pub fn linear_persist(linear: i128, pos_incident: i128, neg_incident: i128) -> u
 pub type Link = (u32, i64);
 
 /// Toggle variable `v` in `{0, 1}` for a QUBO `sum l_i x_i + sum q_ij x_i x_j`,
-/// keeping every single-variable flip gain exact.
+/// keeping every single-variable flip gain exact with hoisted state and branchless sign flip.
+#[inline]
 pub fn flip(v: usize, near: &[Link], x: &mut [u8], gains: &mut [i64]) {
-    x[v] ^= 1;
+    let xv = x[v] ^ 1;
+    x[v] = xv;
     gains[v] = -gains[v];
     for &(u, q) in near {
         let u = u as usize;
-        gains[u] += if x[u] == x[v] { -q } else { q };
+        let mask = -((x[u] == xv) as i64);
+        gains[u] += (q ^ mask).wrapping_sub(mask);
     }
 }
 

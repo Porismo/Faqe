@@ -11,12 +11,13 @@
 //! - Tier 4 (1D MPS <= 128q): Qubit-to-site permutation tracking (halving SWAP SVDs),
 //!   direct `theta` assembly, and single-norm observable evaluation.
 //!
-//! See docs/algorithms/circuit.md and docs/performance-doctrine.md.
+//! See docs/algorithms/circuit.md and https://github.com/Porismo/Perf-Canon.
 mod mps;
 mod pauli;
 mod qasm;
 mod stabilizer;
 mod statevector;
+mod svd;
 
 use mps::run_mps;
 pub(crate) use mps::{Mps, Site};
@@ -24,6 +25,7 @@ use pauli::run_pauli;
 pub(crate) use qasm::parse_qasm;
 use stabilizer::run_stabilizer;
 use statevector::run_statevector;
+pub(crate) use svd::tql2;
 
 use crate::kernels::circuit::symplectic_anticommute;
 use anyhow::{bail, ensure, Context, Result};
@@ -448,5 +450,73 @@ cx q[0], q[2];
         .unwrap();
         assert_eq!(out50["method"], "pauli");
         assert!(out50["error_bound"].as_f64().unwrap() <= 1e-5);
+    }
+
+    #[test]
+    fn blocked_statevector_matches_mps_on_10q_qaoa() {
+        let mut qasm = String::from("OPENQASM 2.0;\nqreg q[10];\n");
+        for i in 0..10 {
+            qasm.push_str(&format!("h q[{i}];\n"));
+        }
+        // Diagonal block mixing low, high, and cross qubits across bit 8 (Z, S, Sdg, Rz, Cz, Rzz).
+        qasm.push_str("z q[1]; s q[8]; sdg q[2]; rz(0.37) q[9]; rz(-0.23) q[5];\n");
+        for i in 0..9 {
+            qasm.push_str(&format!(
+                "rzz({:.4}) q[{i}], q[{}];\n",
+                0.3 + 0.05 * i as f64,
+                i + 1
+            ));
+        }
+        qasm.push_str("cz q[6], q[8]; cz q[7], q[9]; cz q[0], q[9];\n");
+        for i in 0..10 {
+            qasm.push_str(&format!("rx(0.42) q[{i}];\n"));
+        }
+        // Second layer with low-only block + off-diagonal observable.
+        qasm.push_str("rzz(0.25) q[6], q[8]; ry(0.19) q[0]; rx(0.31) q[3];\n");
+
+        // Dense diagonal observable (> 10 terms -> exercises FWHT expectation path) + off-diagonal.
+        let mut obs = Vec::new();
+        for i in 0..9 {
+            obs.push(PauliTerm {
+                coeff: 0.2,
+                pauli: format!("Z{i} Z{}", i + 1),
+            });
+        }
+        for i in 0..6 {
+            obs.push(PauliTerm {
+                coeff: -0.15,
+                pauli: format!("Z{i}"),
+            });
+        }
+        obs.push(PauliTerm {
+            coeff: 0.3,
+            pauli: "X7 Y8".into(),
+        });
+
+        let sv = solve(&CircuitConfig {
+            qasm: &qasm,
+            observable: Some(&obs),
+            shots: 32,
+            seed: 5,
+            method: "statevector",
+            truncation: 1e-12,
+            max_terms: 4096,
+            max_bond: 64,
+        })
+        .unwrap();
+        let mps = solve(&CircuitConfig {
+            qasm: &qasm,
+            observable: Some(&obs),
+            shots: 32,
+            seed: 5,
+            method: "mps",
+            truncation: 1e-12,
+            max_terms: 4096,
+            max_bond: 64,
+        })
+        .unwrap();
+        let e_sv = sv["expectation"].as_f64().unwrap();
+        let e_mps = mps["expectation"].as_f64().unwrap();
+        assert!((e_sv - e_mps).abs() < 1e-10, "sv={e_sv} vs mps={e_mps}");
     }
 }

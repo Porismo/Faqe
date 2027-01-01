@@ -4,24 +4,18 @@ Mandatory instructions for AI coding agents and automated contributors working i
 
 ## Project Overview
 
-FAQE is a standalone Rust (`#![forbid(unsafe_code)]`) classical solver suite with 17 tasks—11 benchmarked against archived quantum hardware results and 6 universal engines (`qubo`, `ilp`, `sat`, `chemistry`, `circuit`, `hamiltonian`)—exposed uniformly via Rust library API, CLI (`faqe`), and MCP server (`faqe-mcp`). All solvers run offline, deterministically from explicit seeds, with zero external solver crate dependencies and independent proof checking in [`verification/proof.py`](verification/proof.py).
+FAQE is a standalone Rust (`#![forbid(unsafe_code)]`) classical solver suite with 17 tasks—11 benchmarked against archived quantum hardware results and 6 universal engines (`qubo`, `ilp`, `sat`, `chemistry`, `circuit`, `hamiltonian`)—exposed uniformly via Rust library API, CLI (`faqe`), and MCP server (`faqe-mcp`). All solvers run offline, deterministically from explicit seeds, with zero external solver crate dependencies (using only standard utility/math crates such as `nalgebra`, plus macOS `wgpu` Metal and frozen RCS `pulp` archive replay) and independent proof checking in [`verification/proof.py`](verification/proof.py).
 
-## Mandatory Performance Doctrine
+## Performance Canon
 
-**Every change that adds, modifies, or optimizes a solver, parser, or mathematical kernel MUST follow the [FAQE Performance Doctrine](docs/performance-doctrine.md) and [Adding Algorithms](docs/adding-algorithms.md). Read both documents in full before writing code.**
+This repository is governed by the single **Porismo Performance Canon** at <https://github.com/Porismo/Perf-Canon>. Every change that adds, modifies, or optimizes a solver, parser, or mathematical kernel MUST follow <https://github.com/Porismo/Perf-Canon> and [`docs/adding-algorithms.md`](docs/adding-algorithms.md). Read both before writing code. Do not copy, paraphrase, or maintain competing local performance doctrines, rubrics, or law lists in this repository.
 
-Non-negotiable doctrinal requirements:
+**Declared Substrate & Domain Profiles:**
 
-1. **Everything fully decomposed & factorized:** Split into connected components, $\alpha \otimes \beta$ string tensor products, $\mathbb{F}_2$ affine subspaces, causal light-cones, or Walsh–Hadamard / flip-mask coalesced passes before general search or eigensolvers.
-2. **Tractable fast paths before heuristics:** Recognize and dispatch polynomial / bounded-treewidth / symmetry subclasses (exact treewidth, 2-SAT SCC, Horn, submodular roof duality, Clifford, real even-$Y$ Hamiltonians) ahead of metaheuristics or dense complex fallbacks.
-3. **Fixed-point kernelization & persistency:** Exhaust dimension-preserving reductions (`linear_persist`, QPBO strong persistency, Bradley–Hammer–Wolsey `tighten_coeff`, Crowder–Johnson–Padberg `reduced_cost_fix`) before branching.
-4. **Incremental & rank-1 evolution:** Maintain $O(\text{deg})$ or $O(\mathrm{nnz}(\Delta))$ updates (sparse LU/eta updates, incremental `min_lhs` + dirty-row queues, `missing_xor` gains, incremental CSR assembly, warm-start Davidson); never recompute $O(m \cdot n)$ or $O(N_{\text{det}}^2)$ state from scratch.
-5. **Bit-slicing & word-level parallelism:** Use 64-way vertical bit-slicing, SWAR transposes, packed `u32` literals, and division-free combinatorial bit ops (`next_combination`) instead of bit-by-bit loops or hash lookups.
-6. **Flat arenas & zero-allocation hot loops:** Eliminate `HashMap`, `BTreeMap`, `Vec<Vec<T>>`, and per-node / per-step / per-trial heap allocations inside hot loops. Use flat SoA/CSR arenas and streaming parsers.
-7. **Spectral & inequality-screened operators:** Prefer exponentially convergent spectral propagators (Chebyshev + Miller Bessel), merged symplectic steps, causal light-cones, and inequality screening over low-order brute-force loops.
-8. **Shape-matched numerical & arithmetic hygiene:** Use thin QR for canonicalization (never full SVD when no truncation occurs), hoist trig/reciprocals, and avoid heap `BigInt` on `i128`-representable exact rounding fast paths.
-9. **Mine 1960s–1980s literature first:** Before micro-tuning, check whether an overlooked classic algorithm removes an asymptotic factor or memory bottleneck cleanly in safe, dependency-free Rust.
-10. **Proof-preserving kernels & hardware-truth paired gating:** Preserve or strictly tighten [`verification/proof.py`](verification/proof.py) certificates, prove hot mathematical invariants in `#![no_std]` Kani contracts, and verify every speedup with randomized paired runs (`>= 7` rounds, single-threaded, reporting wall time, CPU time, peak RSS, and proof/answer parity) with zero regressions.
+- **Exactness & Search:** `Exact-First + Bounded-Tolerance` (tractable exact fast paths run first; stochastic heuristics run only after exact paths fail; discrete decisions exact; continuous outputs verified against explicit numerical tolerances).
+- **Substrate & Safety:** `Safe-Rust Flat-Arena` (`#![forbid(unsafe_code)]`, zero explicit SIMD intrinsics, flat SoA/CSR arenas, zero `HashMap`/`Vec<Vec<T>>` in hot loops, gold-standard `[profile.release]` with `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `#![no_std]` Kani kernels).
+- **Concurrency & Cadence:** `Single-Threaded Core` (pinned `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1`; no brute-force parallelism hiding algorithmic waste).
+- **Verification:** `Kani + Stdlib Oracle` (`#![no_std]` Kani `0.68.0` contracts + zero-import Python stdlib answer checker in `verification/proof.py`).
 
 ## Contracts, Proofs & Kani Compatibility
 
@@ -64,7 +58,7 @@ Before releasing or merging substantial solver changes, also dispatch and verify
 
 ## Repository & Git Rules
 
-- Keep `#![forbid(unsafe_code)]` everywhere; do not add new external solver dependencies to `Cargo.toml` or enable `lto = "thin"`.
+- Keep `#![forbid(unsafe_code)]` everywhere; do not add new external solver dependencies or SIMD intrinsics (`std::arch`/`core::arch`/`#[target_feature]`/`pulp` outside frozen `rust/circuits/archive/`); preserve the gold-standard `[profile.release]` (`lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`) in `Cargo.toml`.
 - Never commit `.venv`, `uv.lock`, temporary benchmark outputs, or downloaded caches into the repository.
-- Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) pull request titles and fill out `.github/pull_request_template.md` with paired benchmark and doctrine compliance evidence.
+- Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) pull request titles and fill out `.github/pull_request_template.md` with paired benchmark and canon compliance evidence.
 - Branch `main` is protected by `Protect Main` requiring an approving review from someone other than the last pusher; never attempt to bypass branch protections.
