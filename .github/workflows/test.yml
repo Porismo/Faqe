@@ -27,6 +27,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Enforce Performance Canon and Kani hygiene (< 5 s)
+        run: python verification/perf_canon.py
       - name: Test the Rust crate and run the standalone examples
         run: |
           cargo fmt --all --check
@@ -46,8 +48,6 @@ jobs:
           persist-credentials: false
       - run: python -m pip install './reference[agent,test]'
       - run: ruff check tests verification && ruff format --check tests verification
-      - name: Enforce Performance Doctrine and Kani hygiene
-        run: python verification/doctrine.py
       # Includes the native tests of every algorithm contract; Kani proves them in the full suite.
       - run: python -m pytest -q
       - name: Verify all 21 universal engine stress workloads and proofs
@@ -126,8 +126,8 @@ jobs:
           persist-credentials: false
       - run: python -m pip install './reference[agent,test]'
       - run: ruff check tests verification && ruff format --check tests verification
-      - name: Enforce Performance Doctrine and Kani hygiene
-        run: python verification/doctrine.py
+      - name: Enforce Performance Canon and Kani hygiene
+        run: python verification/perf_canon.py
       - uses: actions/cache@v4
         with:
           path: ~/.cache/faqe/compact
