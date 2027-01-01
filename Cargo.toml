@@ -38,6 +38,8 @@ pollster = "0.4"
 name = "rcs-audit"
 path = "verification/rcs.rs"
 
+# Gold-standard release profile. Keeps default `panic = "unwind"` so
+# `cargo test --release` retains test panic capture across harnesses.
 [profile.release]
 lto = "fat"
 codegen-units = 1

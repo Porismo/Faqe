@@ -49,7 +49,7 @@ def check_markdown_links() -> list[str]:
     return errors
 
 
-def check_agents_and_doctrine() -> list[str]:
+def check_agents_and_canon() -> list[str]:
     errors: list[str] = []
     for competing in (
         "docs/performance-doctrine.md",
@@ -73,9 +73,18 @@ def check_agents_and_doctrine() -> list[str]:
             "Safe-Rust Flat-Arena",
             "Single-Threaded Core",
             "Kani + Stdlib Oracle",
+            "verification/perf_canon.py",
         ):
             if req not in text:
                 errors.append(f"AGENTS.md must reference {req}")
+    for doc in ("CONTRIBUTING.md", "docs/README.md"):
+        doc_path = ROOT / doc
+        if not doc_path.exists():
+            errors.append(f"Missing {doc}")
+        elif "https://github.com/Porismo/Perf-Canon" not in doc_path.read_text(
+            encoding="utf-8"
+        ):
+            errors.append(f"{doc} must link https://github.com/Porismo/Perf-Canon")
     return errors
 
 
@@ -98,9 +107,10 @@ def check_release_profile() -> list[str]:
 
 def check_kani_and_safety_hygiene() -> list[str]:
     errors: list[str] = []
-    lib_rs = (ROOT / "rust/lib.rs").read_text(encoding="utf-8")
-    if "#![forbid(unsafe_code)]" not in lib_rs:
-        errors.append("rust/lib.rs missing #![forbid(unsafe_code)]")
+    for entry in ("rust/lib.rs", "rust/main.rs", "rust/mcp.rs"):
+        entry_rs = (ROOT / entry).read_text(encoding="utf-8")
+        if "#![forbid(unsafe_code)]" not in entry_rs:
+            errors.append(f"{entry} missing #![forbid(unsafe_code)]")
 
     kernel_dir = ROOT / "src/faqe/native/kernels"
     contract_dir = ROOT / "verification/contracts"
@@ -168,7 +178,7 @@ def check_deliverables() -> list[str]:
 def main() -> int:
     errors = [
         *check_markdown_links(),
-        *check_agents_and_doctrine(),
+        *check_agents_and_canon(),
         *check_release_profile(),
         *check_kani_and_safety_hygiene(),
         *check_deliverables(),
